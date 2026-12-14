@@ -1,0 +1,48 @@
+menu "SIM7670G 4G & GPS Example Config"
+
+    config EXAMPLE_HTTP_URL
+        string "Target HTTP URL"
+        default "http://example.com"
+        help
+            URL to request over the 4G PPP connection.
+
+    config EXAMPLE_ENABLE_PDP_CONTEXT
+        bool "Manually configure PDP Context (APN)"
+        default n
+        help
+            Enable if your cellular carrier requires an explicit APN before PPP dial-up.
+
+    config EXAMPLE_MODEM_APN
+        string "Cellular APN"
+        depends on EXAMPLE_ENABLE_PDP_CONTEXT
+        default "internet"
+        help
+            Access Point Name (APN) for your SIM card.
+
+    config EXAMPLE_MODEM_USB_ITF_NUM
+        int "SIM7670G USB Modem (PPP) interface number"
+        default 5
+        help
+            USB bInterfaceNumber for the SIM7670G Modem/PPP port (default 5 for VID 0x1E0E / PID 0x9011).
+
+    config EXAMPLE_MODEM_AT_ITF_NUM
+        int "SIM7670G USB secondary AT interface number (-1 to share Modem port)"
+        default -1
+        help
+            Optional secondary USB AT interface number for simultaneous AT commands during PPP.
+            Set to -1 (default) to use single-interface mode (stops PPP before polling GPS AT commands).
+
+    config EXAMPLE_MODEM_POWER_GPIO
+        int "Modem power/reset control GPIO (-1 to disable)"
+        default 33
+        help
+            On Waveshare ESP32-S3-SIM7670G-4G, GPIO33 controls the VVBAT MOSFET (HIGH = powered ON, LOW = OFF).
+
+    config EXAMPLE_GPS_POLL_INTERVAL_SEC
+        int "GPS polling interval (seconds)"
+        default 5
+        range 1 3600
+        help
+            Interval between AT+CGPSINFO queries printed to the Serial Console.
+
+endmenu

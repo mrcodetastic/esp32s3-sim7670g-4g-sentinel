@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Login — ESP32-S3 4G Gateway</title>
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+  <div class="login-wrap">
+    <div class="card login-card">
+      <div style="margin-bottom:18px;">
+        <h2 style="font-size:1.25rem;color:#fff;">ESP32-S3 4G Gateway</h2>
+        <p class="card-sub">SIM7670G Router Administration</p>
+      </div>
+      <form id="login-form">
+        <div class="field" style="margin-bottom:12px;">
+          <label for="username">Username</label>
+          <input id="username" class="input" type="text" value="esp32" autocomplete="username" required>
+        </div>
+        <div class="field" style="margin-bottom:16px;">
+          <label for="password">Password</label>
+          <input id="password" class="input" type="password" placeholder="Enter password" autocomplete="current-password" required>
+        </div>
+        <div id="login-error" style="color:var(--err);font-size:0.84rem;margin-bottom:12px;display:none;"></div>
+        <button type="submit" class="btn btn-primary" style="width:100%;">Sign In</button>
+      </form>
+    </div>
+  </div>
+  <script src="/js/login.js"></script>
+</body>
+</html>

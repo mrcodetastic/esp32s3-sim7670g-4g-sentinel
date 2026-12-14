@@ -1,0 +1,9 @@
+# Standard 16MB Flash Partition Table (Dual OTA + LittleFS Storage)
+# Name,   Type, SubType,  Offset,   Size,   Flags
+nvs,      data, nvs,      0xa000,   0x6000,
+otadata,  data, ota,      0x10000,  0x2000,
+phy_init, data, phy,      0x12000,  0x1000,
+ota_0,    app,  ota_0,    0x20000,  4M,
+ota_1,    app,  ota_1,    0x420000, 4M,
+storage,  data, littlefs, 0x820000, 7M,
+coredump, data, coredump, 0xF20000, 64K,

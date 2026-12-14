@@ -1,0 +1,78 @@
+menu "4G Modem Manager Configuration"
+
+    config MODEM_UART_NUM
+        int "Dedicated Modem AT UART Port Number"
+        default 1
+        range 1 2
+        help
+            ESP32-S3 hardware UART port wired to SIM7670G main UART via TXB0104 level shifter.
+
+    config MODEM_UART_TX_GPIO
+        int "Modem UART TX GPIO (ESP32 TX -> Modem RXD)"
+        default 18
+        help
+            On Waveshare ESP32-S3-SIM7670G-4G, GPIO18 connects through U14 (TXB0104) to SIM7670G pin 10 (RXD).
+
+    config MODEM_UART_RX_GPIO
+        int "Modem UART RX GPIO (ESP32 RX <- Modem TXD)"
+        default 17
+        help
+            On Waveshare ESP32-S3-SIM7670G-4G, GPIO17 connects through U14 (TXB0104) to SIM7670G pin 9 (TXD).
+
+    config MODEM_UART_DTR_GPIO
+        int "Modem UART DTR GPIO (-1 to disable)"
+        default 45
+        help
+            On Waveshare ESP32-S3-SIM7670G-4G, GPIO45 connects through U14 (TXB0104) to SIM7670G pin 3 (DTR).
+
+    config MODEM_UART_RI_GPIO
+        int "Modem UART RI GPIO (-1 to disable)"
+        default 40
+        help
+            On Waveshare ESP32-S3-SIM7670G-4G, GPIO40 connects through U14 (TXB0104) to SIM7670G pin 4 (RI).
+
+    config MODEM_UART_BAUD_RATE
+        int "Modem UART Baud Rate"
+        default 115200
+        help
+            Default baud rate for SIM7670G main UART interface.
+
+    config MODEM_POWER_GPIO
+        int "Modem VVBAT Power Control GPIO (-1 to disable)"
+        default 33
+        help
+            On Waveshare ESP32-S3-SIM7670G-4G, GPIO33 controls the VVBAT MOSFET (HIGH = powered ON, LOW = OFF).
+
+    config MODEM_USB_PPP_ITF_NUM
+        int "SIM7670G USB PPP Interface Number"
+        default 5
+        help
+            USB bInterfaceNumber for SIM7670G Modem/PPP port (default 5 for VID 0x1E0E / PID 0x9011).
+
+    config MODEM_DEFAULT_ENABLE_PDP
+        bool "Enable Custom PDP Context (APN) by Default"
+        default n
+        help
+            Can also be changed at runtime via the Web Administration interface (persisted in NVS).
+
+    config MODEM_DEFAULT_APN
+        string "Default Cellular APN"
+        default "internet"
+        help
+            Default Access Point Name (APN) when custom PDP context is enabled.
+
+    config MODEM_DEFAULT_GPS_POLL_SEC
+        int "Default GPS Polling Interval (seconds)"
+        default 10
+        range 2 3600
+        help
+            Default interval between GNSS queries over the dedicated UART1 AT channel.
+
+    config MODEM_DEFAULT_GPS_HISTORY_MAX
+        int "Default GPS Location History Count"
+        default 50
+        range 5 200
+        help
+            Default number of recent GNSS fixes retained for the OpenStreetMap history trail.
+
+endmenu

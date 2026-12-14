@@ -1,0 +1,30 @@
+# ESP-IDF build & managed component outputs
+build/
+**/build/
+managed_components/
+**/managed_components/
+dependencies.lock
+sdkconfig.old
+*.bin
+*.elf
+*.map
+*.o
+*.d
+
+# Local PHP/SQLite runtime databases
+public_html/*.sqlite
+public_html/*.sqlite-wal
+public_html/*.sqlite-shm
+public_html/*.db
+
+# Large proprietary modem firmware archives (>100MB GitHub limit)
+*.rar
+*.zip
+docs/7670G fw update/
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

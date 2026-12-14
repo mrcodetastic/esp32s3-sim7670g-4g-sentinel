@@ -1,0 +1,831 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ESP32-S3 4G Gateway Admin</title>
+  <link rel="stylesheet" href="/css/style.css">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+</head>
+<body>
+<div class="app-shell">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <h1>ESP32-S3 4G Gateway</h1>
+      <span>SIM7670G Persistent PPP</span>
+    </div>
+    <ul class="nav">
+      <li><button class="active" data-page="overview">&#9635; System Overview</button></li>
+      <li><button data-page="network">&#9673; Network Statistics</button></li>
+      <li><button data-page="modem">&#9000; Modem Admin (UART)</button></li>
+      <li><button data-page="sms">&#9993; SMS Messages</button></li>
+      <li><button data-page="imu">&#9737; IMU / Motion</button></li>
+      <li><button data-page="location">&#9678; Location (OSM)</button></li>
+      <li><button data-page="trip">&#9873; Trip Logger</button></li>
+      <li><button data-page="sleeptest">&#9790; Sleep / Wake Test</button></li>
+      <li><button data-page="settings">&#9881; General Settings</button></li>
+    </ul>
+    <div class="sidebar-footer">
+      <button class="btn btn-secondary btn-sm" id="btn-logout">Sign Out</button>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="menu-btn" id="menu-btn" aria-label="Menu">&#9776;</button>
+        <div class="page-title" id="page-title">System Overview</div>
+      </div>
+      <div class="topbar-right">
+        <span id="top-clients-badge" class="badge badge-info">AP: 0</span>
+        <span id="top-bat-badge" class="badge badge-info">BAT: --</span>
+        <span id="top-ppp-badge" class="badge badge-warn">PPP: --</span>
+        <span id="top-sig" class="card-sub">-- dBm</span>
+      </div>
+    </header>
+
+    <main class="content">
+      <!-- ==================== 1. SYSTEM OVERVIEW ==================== -->
+      <section class="page active" id="page-overview">
+        <div class="grid grid-4">
+          <div class="card">
+            <div class="card-sub">CPU Usage</div>
+            <div class="stat-value" id="ov-cpu">--%</div>
+            <div class="bar-wrap"><div class="bar-fill" id="ov-cpu-bar" style="width:0%"></div></div>
+            <div class="stat-meta" id="ov-cpu-meta">ESP32-S3 @ -- MHz</div>
+          </div>
+          <div class="card">
+            <div class="card-sub">Internal Heap</div>
+            <div class="stat-value" id="ov-heap">-- KB</div>
+            <div class="bar-wrap"><div class="bar-fill" id="ov-heap-bar" style="width:0%"></div></div>
+            <div class="stat-meta" id="ov-heap-meta">Min free: -- KB</div>
+          </div>
+          <div class="card">
+            <div class="card-sub">System Uptime</div>
+            <div class="stat-value" id="ov-uptime">--</div>
+            <div class="stat-meta" id="ov-reset">Reset: --</div>
+          </div>
+          <div class="card">
+            <div class="card-sub">4G PPP Link</div>
+            <div class="stat-value" id="ov-ppp-state" style="font-size:1.2rem;">--</div>
+            <div class="stat-meta" id="ov-ppp-ip">IP: --</div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Operating Mode</div>
+              <div class="card-sub" id="ov-mode-desc">WiFi Access Point: always-on 4G router (no automatic GPS trip logging, uploads, or auto-sleep).</div>
+            </div>
+            <div class="row-inline">
+              <span id="ov-mode-badge" class="badge badge-info">WiFi Access Point</span>
+              <select id="ov-mode-select" class="select" style="width:auto;min-width:190px;">
+                <option value="wifi_ap">WiFi Access Point (Default)</option>
+                <option value="car_tracker">Car Tracker (Auto-Log &amp; Sleep)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Hardware &amp; Storage</div>
+              <div class="row-inline">
+                <button class="btn btn-secondary btn-sm" id="btn-hw-dump">Memory &amp; Flash Dump</button>
+                <button class="btn btn-danger btn-sm" id="btn-reboot">Reboot ESP32</button>
+              </div>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="kv-k">Chip / Cores</span><span class="kv-v" id="ov-chip">--</span></div>
+              <div class="kv-row"><span class="kv-k">ESP-IDF Version</span><span class="kv-v" id="ov-idf">--</span></div>
+              <div class="kv-row"><span class="kv-k">Firmware Version</span><span class="kv-v" id="ov-app">--</span></div>
+              <div class="kv-row"><span class="kv-k">PSRAM Free / Total</span><span class="kv-v" id="ov-psram">--</span></div>
+              <div class="kv-row"><span class="kv-k">Flash Size</span><span class="kv-v" id="ov-flash">--</span></div>
+              <div class="kv-row"><span class="kv-k">LittleFS Usage</span><span class="kv-v" id="ov-spiffs">--</span></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Gateway Connectivity</div>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="kv-k">Wi-Fi SoftAP SSID</span><span class="kv-v" id="ov-wifi-ssid">--</span></div>
+              <div class="kv-row"><span class="kv-k">SoftAP IP / Channel</span><span class="kv-v" id="ov-wifi-ip">--</span></div>
+              <div class="kv-row"><span class="kv-k">4G Operator</span><span class="kv-v" id="ov-oper">--</span></div>
+              <div class="kv-row"><span class="kv-k">4G Signal</span><span class="kv-v" id="ov-sig">--</span></div>
+              <div class="kv-row"><span class="kv-k">USB PPP Transport</span><span class="kv-v" id="ov-usb">--</span></div>
+              <div class="kv-row"><span class="kv-k">UART1 AT Channel</span><span class="kv-v" id="ov-uart">--</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" id="hw-dump-card" style="display:none;margin-bottom:16px;">
+          <div class="card-header">
+            <div class="card-title">Hardware, PSRAM, Flash &amp; Partition Dump (<code>GET /api/system/hardware</code>)</div>
+            <div class="row-inline">
+              <button class="btn btn-secondary btn-sm" id="btn-hw-refresh">Refresh</button>
+              <button class="btn btn-secondary btn-sm" id="btn-hw-copy">Copy</button>
+              <button class="btn btn-secondary btn-sm" id="btn-hw-close">Close</button>
+            </div>
+          </div>
+          <div id="hw-dump-output" class="terminal" style="height:320px;">Loading hardware diagnostics...</div>
+        </div>
+
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Battery Fuel Gauge (MAX17048)</div>
+              <span id="ov-bat-badge" class="badge badge-info">--</span>
+            </div>
+            <div class="stat-value" id="ov-bat-pct">--%</div>
+            <div class="bar-wrap"><div class="bar-fill ok" id="ov-bat-bar" style="width:0%"></div></div>
+            <div class="kv-list" style="margin-top:10px;">
+              <div class="kv-row"><span class="kv-k">Cell Voltage</span><span class="kv-v" id="ov-bat-v">-- V</span></div>
+              <div class="kv-row"><span class="kv-k">Charge / Discharge Rate</span><span class="kv-v" id="ov-bat-rate">-- %/hr</span></div>
+              <div class="kv-row"><span class="kv-k">JSON Endpoint</span><span class="kv-v" style="font-family:monospace;">GET /api/battery</span></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Status LED (WS2812B &bull; GPIO38)</div>
+              <div class="row-inline">
+                <span class="led-swatch" id="ov-led-swatch"></span>
+                <span id="ov-led-state" class="badge badge-info">--</span>
+              </div>
+            </div>
+            <div class="row-inline" style="margin-bottom:10px;">
+              <label class="field-check" style="margin:0;">
+                <input type="checkbox" id="led-enable" checked> Enable LED
+              </label>
+              <label class="field-check" style="margin:0;">
+                <input type="checkbox" id="led-manual"> Manual Color
+              </label>
+              <input type="color" id="led-color" value="#00b4ff" style="width:36px;height:28px;border:none;background:transparent;cursor:pointer;">
+            </div>
+            <div class="field" style="margin-bottom:10px;">
+              <label for="led-bright">Brightness: <span id="led-bright-val">30</span>%</label>
+              <input id="led-bright" type="range" min="0" max="100" value="30" style="width:100%;">
+            </div>
+            <div class="row-inline">
+              <button class="btn btn-primary btn-sm" id="btn-led-apply">Apply LED</button>
+              <button class="btn btn-secondary btn-sm" id="btn-led-flash">Test Flash</button>
+              <span class="card-sub">Auto: Red=Down, Amber=Dial, Blue=4G, Green=4G+GPS</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div class="card-title">MPU-6050 Motion &amp; Orientation (GY-521 &bull; SDA=GPIO1, SCL=GPIO42, INT=GPIO21)</div>
+            <div class="row-inline">
+              <span id="ov-imu-badge" class="badge badge-warn">--</span>
+              <button class="btn btn-secondary btn-sm" id="btn-imu-cal">Calibrate Gyro</button>
+            </div>
+          </div>
+          <div class="grid grid-4" style="margin-bottom:0;">
+            <div>
+              <div class="card-sub">Pitch / Roll</div>
+              <div class="stat-value" id="ov-imu-tilt" style="font-size:1.25rem;">--° / --°</div>
+            </div>
+            <div>
+              <div class="card-sub">Linear Accel (X, Y, Z)</div>
+              <div class="stat-value" id="ov-imu-lin" style="font-size:1.05rem;">-- m/s²</div>
+            </div>
+            <div>
+              <div class="card-sub">G-Force / Speed Est.</div>
+              <div class="stat-value" id="ov-imu-g" style="font-size:1.25rem;">-- g</div>
+            </div>
+            <div>
+              <div class="card-sub">Temp / Sleep Mode</div>
+              <div class="stat-value" id="ov-imu-temp" style="font-size:1.1rem;">-- °C</div>
+              <div class="stat-meta" id="ov-imu-sleep">Auto-sleep: Inactive</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Connected Wi-Fi AP Clients (<span id="ov-client-count">0</span>)</div>
+            <span class="card-sub" style="font-family:monospace;">GET /api/clients</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>MAC Address</th><th>IP Address</th><th>RSSI</th><th>Mode</th><th>Connected</th><th>Action</th></tr></thead>
+              <tbody id="ov-clients-body"><tr><td colspan="6" class="card-sub">No clients connected</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 2. NETWORK STATISTICS ==================== -->
+      <section class="page" id="page-network">
+        <div class="grid grid-3">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">PPP Connection</div>
+              <span id="net-ppp-badge" class="badge badge-warn">--</span>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="kv-k">PPP Uptime</span><span class="kv-v" id="net-uptime">--</span></div>
+              <div class="kv-row"><span class="kv-k">IP Address</span><span class="kv-v" id="net-ip">--</span></div>
+              <div class="kv-row"><span class="kv-k">Netmask</span><span class="kv-v" id="net-mask">--</span></div>
+              <div class="kv-row"><span class="kv-k">Gateway</span><span class="kv-v" id="net-gw">--</span></div>
+              <div class="kv-row"><span class="kv-k">Primary DNS</span><span class="kv-v" id="net-dns1">--</span></div>
+              <div class="kv-row"><span class="kv-k">Reconnects</span><span class="kv-v" id="net-reconn">0</span></div>
+              <div class="kv-row"><span class="kv-k">Last Disconnect</span><span class="kv-v" id="net-reason">None</span></div>
+            </div>
+            <div style="margin-top:12px;">
+              <button class="btn btn-secondary btn-sm" id="btn-ppp-reconn">Reconnect PPP</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Cellular Signal &amp; Network</div>
+            </div>
+            <div class="stat-value" id="net-sig-dbm">-- dBm</div>
+            <div class="bar-wrap"><div class="bar-fill ok" id="net-sig-bar" style="width:0%"></div></div>
+            <div class="kv-list" style="margin-top:10px;">
+              <div class="kv-row"><span class="kv-k">CSQ RSSI / BER</span><span class="kv-v" id="net-csq">--</span></div>
+              <div class="kv-row"><span class="kv-k">Operator</span><span class="kv-v" id="net-oper">--</span></div>
+              <div class="kv-row"><span class="kv-k">Active APN (CGDCONT)</span><span class="kv-v" id="net-apn">--</span></div>
+              <div class="kv-row"><span class="kv-k">Modem PDP IP (CGPADDR)</span><span class="kv-v" id="net-pdp-ip">--</span></div>
+              <div class="kv-row"><span class="kv-k">EPS Reg (CEREG)</span><span class="kv-v" id="net-reg">--</span></div>
+              <div class="kv-row"><span class="kv-k">GPRS Reg (CGREG)</span><span class="kv-v" id="net-cgreg">--</span></div>
+              <div class="kv-row"><span class="kv-k">Packet Attach (CGATT)</span><span class="kv-v" id="net-cgatt">--</span></div>
+              <div class="kv-row"><span class="kv-k">System Mode (CNSMOD)</span><span class="kv-v" id="net-cnsmod">--</span></div>
+              <div class="kv-row"><span class="kv-k">Access Tech (CPSI)</span><span class="kv-v" id="net-tech">--</span></div>
+              <div class="kv-row"><span class="kv-k">LTE RSRP / RSRQ</span><span class="kv-v" id="net-lte">--</span></div>
+              <div class="kv-row"><span class="kv-k">SIM Status / ICCID</span><span class="kv-v" id="net-sim">--</span></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Data Usage &amp; Routing (LwIP)</div>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="kv-k">Default Route Netif</span><span class="kv-v" id="net-def-netif">--</span></div>
+              <div class="kv-row"><span class="kv-k">SoftAP NAPT</span><span class="kv-v" id="net-ap-napt">--</span></div>
+              <div class="kv-row"><span class="kv-k">IP Forwarded / Err / Drop</span><span class="kv-v" id="net-ip-fw">--</span></div>
+              <div class="kv-row"><span class="kv-k">Received (RX)</span><span class="kv-v" id="net-rx-bytes">--</span></div>
+              <div class="kv-row"><span class="kv-k">Transmitted (TX)</span><span class="kv-v" id="net-tx-bytes">--</span></div>
+              <div class="kv-row"><span class="kv-k">RX Packets</span><span class="kv-v" id="net-rx-pkts">--</span></div>
+              <div class="kv-row"><span class="kv-k">TX Packets</span><span class="kv-v" id="net-tx-pkts">--</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div class="card-title">Connected Wi-Fi AP Clients (<span id="net-client-count">0</span>)</div>
+            <span class="card-sub" style="font-family:monospace;">GET /api/clients</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>MAC Address</th><th>IP Address</th><th>RSSI</th><th>Mode</th><th>Connected</th><th>Action</th></tr></thead>
+              <tbody id="net-clients-body"><tr><td colspan="6" class="card-sub">No clients connected</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Connectivity Diagnostics (ICMP Ping)</div>
+          </div>
+          <div class="row-inline" style="margin-bottom:12px;">
+            <input id="ping-host" class="input" style="max-width:260px;" value="8.8.8.8" placeholder="Host or IPv4 (e.g. 8.8.8.8)">
+            <select id="ping-count" style="max-width:110px;">
+              <option value="2">2 pings</option>
+              <option value="4" selected>4 pings</option>
+              <option value="6">6 pings</option>
+            </select>
+            <button class="btn btn-primary" id="btn-ping">Run Ping Test</button>
+          </div>
+          <div id="ping-output" class="terminal" style="height:120px;">Ready to test connectivity over 4G PPP...</div>
+        </div>
+      </section>
+
+      <!-- ==================== 3. MODEM ADMINISTRATION ==================== -->
+      <section class="page" id="page-modem">
+        <div class="banner" id="modem-uart-banner">
+          Dedicated Hardware UART1 AT Channel (TX=GPIO18, RX=GPIO17, 115200 baud) — AT commands run independently without interrupting the active USB PPP data connection.
+        </div>
+
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Modem Hardware Info</div>
+              <span id="modem-uart-badge" class="badge badge-info">UART1</span>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="kv-k">Manufacturer</span><span class="kv-v" id="md-mfg">--</span></div>
+              <div class="kv-row"><span class="kv-k">Model</span><span class="kv-v" id="md-model">--</span></div>
+              <div class="kv-row"><span class="kv-k">Firmware Revision</span><span class="kv-v" id="md-rev">--</span></div>
+              <div class="kv-row"><span class="kv-k">IMEI</span><span class="kv-v" id="md-imei">--</span></div>
+              <div class="kv-row"><span class="kv-k">IMSI</span><span class="kv-v" id="md-imsi">--</span></div>
+              <div class="kv-row"><span class="kv-k">ICCID</span><span class="kv-v" id="md-iccid">--</span></div>
+              <div class="kv-row"><span class="kv-k">SIM Status</span><span class="kv-v" id="md-sim">--</span></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Modem Control</div>
+            </div>
+            <p class="card-sub" style="margin-bottom:14px;">
+              Use Soft Reset (AT+CFUN=1,1) to restart the cellular radio stack, or Hard Power Cycle (GPIO33 VVBAT MOSFET) for full recovery. PPP will automatically reconnect afterward.
+            </p>
+            <div class="row-inline">
+              <button class="btn btn-secondary" id="btn-modem-soft-reset">Soft Reset (AT+CFUN=1,1)</button>
+              <button class="btn btn-danger" id="btn-modem-hard-reset">Hard Power Cycle (GPIO33)</button>
+              <button class="btn btn-secondary" id="btn-modem-clear-apn">Clear Stored APN (Auto)</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div class="card-title">USB Host Enumeration (VID / PID &amp; Interfaces)</div>
+            <div class="row-inline">
+              <span class="card-sub" style="font-family:monospace;">GET /api/modem/usb</span>
+              <button class="btn btn-primary btn-sm" id="btn-usb-enum">Enumerate USB</button>
+              <button class="btn btn-secondary btn-sm" id="btn-usb-copy">Copy</button>
+            </div>
+          </div>
+          <pre id="usb-enum-output" class="terminal" style="height:220px;margin:0;white-space:pre;">Click "Enumerate USB" to inspect attached USB Host devices (VID, PID, interfaces &amp; endpoints)...</pre>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">AT Command Console (Dedicated UART1)</div>
+            <button class="btn btn-secondary btn-sm" id="btn-at-clear">Clear Output</button>
+          </div>
+          <div class="chip-bar" id="at-presets">
+            <button class="chip" data-cmd="AT">AT</button>
+            <button class="chip" data-cmd="ATI">ATI</button>
+            <button class="chip" data-cmd="AT+CSQ">AT+CSQ</button>
+            <button class="chip" data-cmd="AT+COPS?">AT+COPS?</button>
+            <button class="chip" data-cmd="AT+CEREG?">AT+CEREG?</button>
+            <button class="chip" data-cmd="AT+CGREG?">AT+CGREG?</button>
+            <button class="chip" data-cmd="AT+CGPADDR">AT+CGPADDR</button>
+            <button class="chip" data-cmd="AT+CPSI?">AT+CPSI?</button>
+            <button class="chip" data-cmd="AT+CNSMOD?">AT+CNSMOD?</button>
+            <button class="chip" data-cmd="AT+CGDCONT?">AT+CGDCONT?</button>
+            <button class="chip" data-cmd="AT+CPIN?">AT+CPIN?</button>
+            <button class="chip" data-cmd="AT+CGPSINFO">AT+CGPSINFO</button>
+            <button class="chip" data-cmd="AT+CPMS?">AT+CPMS?</button>
+          </div>
+          <form id="at-form" class="row-inline" style="margin-bottom:10px;">
+            <input id="at-input" class="input" style="flex:1;min-width:200px;font-family:monospace;" placeholder="Enter AT command (e.g. AT+CSQ)" autocomplete="off">
+            <button type="submit" class="btn btn-primary" id="btn-at-send">Send Command</button>
+          </form>
+          <div id="at-terminal" class="terminal">AT console ready over UART1. Select a preset or type an AT command above.</div>
+        </div>
+      </section>
+
+      <!-- ==================== 3b. SMS MESSAGES ==================== -->
+      <section class="page" id="page-sms">
+        <div class="grid grid-3">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Send SMS</div>
+              <span class="badge badge-info">UART1</span>
+            </div>
+            <form id="sms-send-form">
+              <div class="field" style="margin-bottom:10px;">
+                <label for="sms-to">Recipient Number</label>
+                <input id="sms-to" class="input" placeholder="e.g. +15551234567" maxlength="32" required>
+              </div>
+              <div class="field" style="margin-bottom:10px;">
+                <label for="sms-text">Message (<span id="sms-chars">0</span> / 160 chars)</label>
+                <textarea id="sms-text" class="input" rows="5" maxlength="250" placeholder="Type your SMS message..." required></textarea>
+              </div>
+              <button type="submit" class="btn btn-primary" id="btn-sms-send" style="width:100%;">Send SMS</button>
+              <div id="sms-send-status" class="card-sub" style="margin-top:8px;"></div>
+            </form>
+          </div>
+
+          <div class="card" style="grid-column: span 2;">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Stored Messages</div>
+                <div class="card-sub" id="sms-storage-info">Storage: --</div>
+              </div>
+              <div class="row-inline">
+                <button class="btn btn-secondary btn-sm" id="btn-sms-refresh">Refresh</button>
+                <button class="btn btn-danger btn-sm" id="btn-sms-del-all">Delete All</button>
+              </div>
+            </div>
+            <div id="sms-list" class="sms-list">
+              <div class="card-sub">Click Refresh to load SMS messages from the SIM/modem.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 3c. IMU / MOTION LIVE FEED ==================== -->
+      <section class="page" id="page-imu">
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div>
+              <div class="card-title">GY-521 (MPU-6050) Live Telemetry Stream</div>
+              <div class="card-sub">I2C1: SDA=GPIO1, SCL=GPIO42, INT=GPIO21 &bull; Endpoint: <code>GET /api/imu</code></div>
+            </div>
+            <div class="row-inline">
+              <span id="imu-page-badge" class="badge badge-warn">Stream Off</span>
+              <label class="switch-wrap" title="Toggle live IMU polling">
+                <input type="checkbox" id="imu-live-toggle">
+                <span class="switch-slider"></span>
+                <span class="switch-label">Live Feed</span>
+              </label>
+              <select id="imu-rate" style="width:auto;">
+                <option value="100">10 Hz (100 ms)</option>
+                <option value="200" selected>5 Hz (200 ms)</option>
+                <option value="500">2 Hz (500 ms)</option>
+                <option value="1000">1 Hz (1000 ms)</option>
+              </select>
+              <button class="btn btn-secondary btn-sm" id="btn-imu-page-cal">Calibrate Gyro</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid grid-3">
+          <div class="card" style="display:flex;flex-direction:column;align-items:center;justify-content:center;">
+            <div class="card-header" style="width:100%;">
+              <div class="card-title">Attitude (Pitch / Roll)</div>
+              <span id="imu-motion-badge" class="badge badge-info">--</span>
+            </div>
+            <canvas id="imu-horizon" width="220" height="220" style="border-radius:50%;border:2px solid var(--border);background:#0b1220;"></canvas>
+            <div class="row-inline" style="margin-top:12px;gap:20px;">
+              <div><span class="card-sub">Pitch: </span><strong id="imu-pitch">--°</strong></div>
+              <div><span class="card-sub">Roll: </span><strong id="imu-roll">--°</strong></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><div class="card-title">Acceleration &amp; G-Force</div></div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="kv-k">Linear G-Force</span><span class="kv-v" id="imu-gforce">-- g</span></div>
+              <div class="kv-row"><span class="kv-k">Linear Accel X</span><span class="kv-v" id="imu-lin-x">-- m/s²</span></div>
+              <div class="kv-row"><span class="kv-k">Linear Accel Y</span><span class="kv-v" id="imu-lin-y">-- m/s²</span></div>
+              <div class="kv-row"><span class="kv-k">Linear Accel Z</span><span class="kv-v" id="imu-lin-z">-- m/s²</span></div>
+              <div class="kv-row"><span class="kv-k">Raw Accel X</span><span class="kv-v" id="imu-raw-x">-- m/s²</span></div>
+              <div class="kv-row"><span class="kv-k">Raw Accel Y</span><span class="kv-v" id="imu-raw-y">-- m/s²</span></div>
+              <div class="kv-row"><span class="kv-k">Raw Accel Z</span><span class="kv-v" id="imu-raw-z">-- m/s²</span></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><div class="card-title">Gyroscope &amp; Sensor</div></div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="kv-k">Gyro X / Y / Z</span><span class="kv-v" id="imu-gyro">-- °/s</span></div>
+              <div class="kv-row"><span class="kv-k">Die Temperature</span><span class="kv-v" id="imu-temp">-- °C</span></div>
+              <div class="kv-row"><span class="kv-k">Stillness Timer</span><span class="kv-v" id="imu-still">-- s</span></div>
+              <div class="kv-row"><span class="kv-k">Gyro Calibrated</span><span class="kv-v" id="imu-cal-state">--</span></div>
+              <div class="kv-row"><span class="kv-k">Auto Deep-Sleep</span><span class="kv-v" id="imu-sleep-state">Inactive</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Live Output Feed</div>
+            <div class="row-inline">
+              <button class="btn btn-secondary btn-sm" id="btn-imu-clear">Clear Log</button>
+            </div>
+          </div>
+          <div id="imu-stream-log" class="terminal" style="height:240px;">Toggle "Live Feed" ON above to stream real-time pitch, roll, acceleration, and gyroscope readings...</div>
+        </div>
+      </section>
+
+      <!-- ==================== 4. LOCATION (OPENSTREETMAP) ==================== -->
+      <section class="page" id="page-location">
+        <div class="grid grid-3">
+          <div class="card" style="grid-column: span 2;">
+            <div class="card-header">
+              <div class="card-title">OpenStreetMap Live Position &amp; Track</div>
+              <div class="row-inline">
+                <label class="field-check" style="margin:0;font-size:0.8rem;">
+                  <input type="checkbox" id="loc-autocenter" checked> Auto-center
+                </label>
+                <button class="btn btn-secondary btn-sm" id="btn-loc-fit">Fit Track</button>
+              </div>
+            </div>
+            <div id="osm-map"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Current GNSS Fix</div>
+              <span id="loc-fix-badge" class="badge badge-warn">Waiting</span>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="kv-k">GNSS Receiver</span><span class="kv-v" id="loc-pwr">--</span></div>
+              <div class="kv-row"><span class="kv-k">Latitude</span><span class="kv-v" id="loc-lat">--</span></div>
+              <div class="kv-row"><span class="kv-k">Longitude</span><span class="kv-v" id="loc-lon">--</span></div>
+              <div class="kv-row"><span class="kv-k">Altitude</span><span class="kv-v" id="loc-alt">--</span></div>
+              <div class="kv-row"><span class="kv-k">Speed</span><span class="kv-v" id="loc-spd">--</span></div>
+              <div class="kv-row"><span class="kv-k">Course</span><span class="kv-v" id="loc-crs">--</span></div>
+              <div class="kv-row"><span class="kv-k">UTC / Date</span><span class="kv-v" id="loc-utc">--</span></div>
+              <div class="kv-row"><span class="kv-k">Satellites (Total)</span><span class="kv-v" id="loc-svs-total">--</span></div>
+              <div class="kv-row"><span class="kv-k">GPS / GLO / BDS / GAL</span><span class="kv-v" id="loc-svs-const">--</span></div>
+              <div class="kv-row"><span class="kv-k">PDOP / HDOP / VDOP</span><span class="kv-v" id="loc-dop">--</span></div>
+            </div>
+            <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;">
+            <div class="field" style="margin-bottom:8px;">
+              <label for="loc-hist-limit">History Records to Retain (X: 1-200)</label>
+              <div class="row-inline">
+                <input id="loc-hist-limit" class="input" type="number" min="1" max="200" value="50" style="max-width:100px;">
+                <button class="btn btn-primary btn-sm" id="btn-loc-save-limit">Apply</button>
+                <button class="btn btn-danger btn-sm" id="btn-loc-clear">Clear</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Location History (<span id="loc-hist-count">0</span> records)</div>
+            <span class="card-sub">Click any row to focus on the map</span>
+          </div>
+          <div class="table-wrap" style="max-height:280px;overflow-y:auto;">
+            <table>
+              <thead><tr><th>#</th><th>UTC / Date</th><th>Latitude</th><th>Longitude</th><th>Alt (m)</th><th>Speed (kn)</th></tr></thead>
+              <tbody id="loc-hist-body"><tr><td colspan="6" class="card-sub">No GNSS fixes recorded yet</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 5. GENERAL SETTINGS ==================== -->
+      <section class="page" id="page-settings">
+        <form id="settings-form">
+          <div class="grid grid-2">
+            <div class="card">
+              <div class="card-header"><div class="card-title">Wi-Fi SoftAP Settings</div></div>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="set-ssid">AP SSID</label>
+                  <input id="set-ssid" class="input" maxlength="31" required>
+                </div>
+                <div class="field">
+                  <label for="set-pass">AP Password (min 8 chars, blank = Open)</label>
+                  <input id="set-pass" class="input" type="password" maxlength="63">
+                </div>
+                <div class="field">
+                  <label for="set-auth">Security Mode</label>
+                  <select id="set-auth">
+                    <option value="WPA_WPA2_PSK">WPA/WPA2-PSK</option>
+                    <option value="WPA2_PSK">WPA2-PSK</option>
+                    <option value="OPEN">Open (No Password)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="set-ch">Wi-Fi Channel (1-13)</label>
+                  <input id="set-ch" class="input" type="number" min="1" max="13" value="6">
+                </div>
+                <div class="field">
+                  <label for="set-bw">Channel Bandwidth</label>
+                  <select id="set-bw">
+                    <option value="20">20 MHz</option>
+                    <option value="40">40 MHz</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="set-maxsta">Max Clients (1-10)</label>
+                  <input id="set-maxsta" class="input" type="number" min="1" max="10" value="10">
+                </div>
+              </div>
+              <label class="field-check" style="margin-top:12px;">
+                <input type="checkbox" id="set-hidden"> Hide SSID broadcast
+              </label>
+            </div>
+
+            <div class="card">
+              <div class="card-header"><div class="card-title">Cellular / 4G PPP Settings</div></div>
+              <label class="field-check" style="margin-bottom:12px;">
+                <input type="checkbox" id="set-pdp-en"> Force custom PDP Context (APN + Auth via LTE re-attach on boot &amp; save)
+              </label>
+              <div class="form-grid" style="margin-bottom:12px;">
+                <div class="field">
+                  <label for="set-apn">Access Point Name (APN)</label>
+                  <input id="set-apn" class="input" maxlength="63" placeholder="e.g. uk.lebara.mobi">
+                </div>
+                <div class="field">
+                  <label for="set-apn-auth">PDP / PPP Authentication</label>
+                  <select id="set-apn-auth" class="input">
+                    <option value="0">None</option>
+                    <option value="1">PAP</option>
+                    <option value="2">CHAP</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="set-apn-user">APN Username (optional)</label>
+                  <input id="set-apn-user" class="input" maxlength="31" placeholder="e.g. wap">
+                </div>
+                <div class="field">
+                  <label for="set-apn-pass">APN Password (optional)</label>
+                  <input id="set-apn-pass" class="input" maxlength="31" placeholder="e.g. wap">
+                </div>
+              </div>
+              <label class="field-check">
+                <input type="checkbox" id="set-auto-reconn" checked> Automatic PPP reconnection on link loss
+              </label>
+            </div>
+
+            <div class="card">
+              <div class="card-header"><div class="card-title">GNSS / Location Settings</div></div>
+              <label class="field-check" style="margin-bottom:12px;">
+                <input type="checkbox" id="set-gnss-en" checked> Enable GNSS receiver (AT+CGNSSPWR=1)
+              </label>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="set-gps-poll">Poll Interval (seconds, 2-3600)</label>
+                  <input id="set-gps-poll" class="input" type="number" min="2" max="3600" value="10">
+                </div>
+                <div class="field">
+                  <label for="set-gps-hist">Location History Size X (1-200)</label>
+                  <input id="set-gps-hist" class="input" type="number" min="1" max="200" value="50">
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header"><div class="card-title">Web Administration Credentials</div></div>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="set-web-user">Admin Username</label>
+                  <input id="set-web-user" class="input" maxlength="31">
+                </div>
+                <div class="field">
+                  <label for="set-web-pass">New Password (leave blank to keep)</label>
+                  <input id="set-web-pass" class="input" type="password" maxlength="63" placeholder="Unchanged">
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="row-inline" style="margin-top:8px;">
+            <button type="submit" class="btn btn-primary">Save Settings</button>
+            <button type="button" class="btn btn-secondary" id="btn-save-reboot">Save &amp; Reboot ESP32</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- ==================== 6. TRIP LOGGER & CLOUD ENDPOINT ==================== -->
+      <section class="page" id="page-trip">
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">On-Device Trip Detection</div>
+              <span id="trip-state-badge" class="badge badge-info">IDLE</span>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="kv-k">Active Trip ID</span><span class="kv-v" id="trip-id" style="font-family:monospace;">--</span></div>
+              <div class="kv-row"><span class="kv-k">Duration / Stillness</span><span class="kv-v" id="trip-dur">--</span></div>
+              <div class="kv-row"><span class="kv-k">Distance / Points</span><span class="kv-v" id="trip-dist">--</span></div>
+              <div class="kv-row"><span class="kv-k">Max GPS Speed</span><span class="kv-v" id="trip-max-spd">--</span></div>
+              <div class="kv-row"><span class="kv-k">Peak G / Max Tilt</span><span class="kv-v" id="trip-peak-g">--</span></div>
+              <div class="kv-row"><span class="kv-k">Completed Trips (Session)</span><span class="kv-v" id="trip-completed">0</span></div>
+            </div>
+            <div class="row-inline" style="margin-top:12px;">
+              <button class="btn btn-primary btn-sm" id="btn-trip-start">Start Trip</button>
+              <button class="btn btn-secondary btn-sm" id="btn-trip-end">End Trip</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">LittleFS Queue &amp; Remote Push</div>
+              <span class="card-sub" style="font-family:monospace;">GET /api/trip</span>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="kv-k">Queued Records (LittleFS)</span><span class="kv-v" id="trip-q-count">0</span></div>
+              <div class="kv-row"><span class="kv-k">Queue File Size</span><span class="kv-v" id="trip-q-bytes">0 B</span></div>
+              <div class="kv-row"><span class="kv-k">Total Pushed Records</span><span class="kv-v" id="trip-pushed">0</span></div>
+              <div class="kv-row"><span class="kv-k">Push Success / Fail</span><span class="kv-v" id="trip-push-stats">0 / 0</span></div>
+              <div class="kv-row"><span class="kv-k">Last HTTP Status</span><span class="kv-v" id="trip-http-status">--</span></div>
+              <div class="kv-row"><span class="kv-k">Last Error</span><span class="kv-v" id="trip-last-err">None</span></div>
+            </div>
+            <div class="row-inline" style="margin-top:12px;">
+              <button class="btn btn-primary btn-sm" id="btn-trip-push">Push Now</button>
+              <button class="btn btn-danger btn-sm" id="btn-trip-clear">Clear Queue</button>
+            </div>
+          </div>
+        </div>
+
+        <form id="trip-config-form">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Telemetry Endpoint &amp; Trip Configuration</div>
+            </div>
+            <label class="field-check" style="margin-bottom:14px;">
+              <input type="checkbox" id="trip-cfg-enabled"> Enable automatic on-device trip detection, LittleFS logging, and upload when trip completes
+            </label>
+            <div class="form-grid">
+              <div class="field" style="grid-column:1 / -1;">
+                <label for="trip-cfg-url">Endpoint URL (http:// or https://)</label>
+                <input id="trip-cfg-url" class="input" maxlength="191" placeholder="https://example.com/ingest.php">
+              </div>
+              <div class="field">
+                <label for="trip-cfg-apikey">API Key (optional X-API-Key header)</label>
+                <input id="trip-cfg-apikey" class="input" maxlength="63" placeholder="Leave blank if endpoint is open">
+              </div>
+              <div class="field">
+                <label for="trip-cfg-devid">Device ID</label>
+                <input id="trip-cfg-devid" class="input" maxlength="31" placeholder="esp32-4g-tracker">
+              </div>
+              <div class="field">
+                <label for="trip-cfg-logint">LittleFS Log Aggregation Interval (sec, 2-300)</label>
+                <input id="trip-cfg-logint" class="input" type="number" min="2" max="300" value="10">
+              </div>
+              <div class="field">
+                <label for="trip-cfg-drift">GPS Stationary Drift Tolerance Radius (m, 10-200)</label>
+                <input id="trip-cfg-drift" class="input" type="number" min="10" max="200" value="35">
+              </div>
+              <div class="field">
+                <label for="trip-cfg-timeout">Trip Completion Stillness Timeout (minutes, 0.5-120)</label>
+                <input id="trip-cfg-timeout" class="input" type="number" min="0.5" max="120" step="0.5" value="20">
+              </div>
+              <div class="field">
+                <label for="trip-cfg-gthr">Motion Start Threshold (linear g, 0.05-2.0)</label>
+                <input id="trip-cfg-gthr" class="input" type="number" min="0.05" max="2.0" step="0.05" value="0.15">
+              </div>
+            </div>
+            <p class="card-sub" style="margin-top:10px;">
+              Trips upload automatically as soon as the stillness timeout completes (no periodic upload timer). Stationary GPS wander within the drift tolerance radius or poor-HDOP (&gt;4.0) jumps will not reset the stillness timer.
+            </p>
+            <label class="field-check" style="margin-top:12px;">
+              <input type="checkbox" id="trip-cfg-tlsskip"> Allow self-signed / unverified HTTPS certificates (testing only)
+            </label>
+            <div class="row-inline" style="margin-top:16px;">
+              <button type="submit" class="btn btn-primary">Save Trip Settings</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- ==================== 7. SLEEP & WAKE-UP TEST ==================== -->
+      <section class="page" id="page-sleeptest">
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Deep Sleep &amp; MPU Wake-Up Test</div>
+              <span id="st-phase-badge" class="badge badge-info">IDLE</span>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="kv-k">Completed Wake Cycles</span><span class="kv-v" id="st-wakes">0 / 2</span></div>
+              <div class="kv-row"><span class="kv-k">Last Boot Cause</span><span class="kv-v" id="st-cause">--</span></div>
+              <div class="kv-row"><span class="kv-k">GPS Fix Acquired (Phase 1)</span><span class="kv-v" id="st-gps">No</span></div>
+              <div class="kv-row"><span class="kv-k">Wi-Fi Idle Auto-Off Triggered</span><span class="kv-v" id="st-wifi-off">No</span></div>
+              <div class="kv-row"><span class="kv-k">Wi-Fi Idle Countdown</span><span class="kv-v" id="st-wifi-idle">0 / 120 s</span></div>
+              <div class="kv-row"><span class="kv-k">Connected Wi-Fi Clients</span><span class="kv-v" id="st-clients">0</span></div>
+            </div>
+            <div class="field" style="margin-top:14px;">
+              <label for="st-sleep-mode">Parked Sleep Mode</label>
+              <select id="st-sleep-mode" class="select">
+                <option value="light_pulse">Light Sleep + 7s Orange LED Pulse (1s in / 1s out, 33% brightness)</option>
+                <option value="deep_off">Deep Sleep &mdash; LED Off (lowest power, ~20 &micro;A ESP32-S3)</option>
+              </select>
+            </div>
+            <p class="card-sub" id="st-note" style="margin-top:12px;">Ready to start 2-cycle sleep &amp; MPU wake test.</p>
+            <div class="row-inline" style="margin-top:14px;">
+              <button class="btn btn-primary" id="btn-st-start">Start Sleep &amp; Wake-Up Test</button>
+              <button class="btn btn-secondary" id="btn-st-reset">Reset Test</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">How the Sleep &amp; Wake-Up Test Works</div>
+            </div>
+            <div style="font-size:0.88rem;line-height:1.55;color:var(--text);">
+              <p style="margin-top:0;">This 2-cycle test verifies the ESP32-S3's lowest-power deep sleep, MPU-6050 hardware motion interrupt wakeup, GNSS-triggered logging, and Wi-Fi radio auto-shutdown:</p>
+              <ol style="padding-left:18px;margin:8px 0;">
+                <li><strong>Phase 1 — Deep Sleep #1:</strong> Clicking <em>Start</em> stops the Wi-Fi radio, switches the MPU-6050 into Low-Power Cycle Mode (5 Hz High-Pass Filter, latched active-LOW interrupt on <code>GPIO21</code>), drives <code>GPIO33</code> LOW (toggling the modem VVBAT MOSFET), and enters ESP32-S3 deep sleep (~10–25 &micro;A on the S3).</li>
+                <li><strong>Wake #1 &amp; GPS Logging:</strong> Move or bump the MPU-6050 to pull <code>GPIO21</code> LOW. The ESP32-S3 wakes immediately via RTC EXT0, skips gyro re-calibration (reusing RTC RAM offsets), and starts logging trip data to LittleFS as soon as GNSS acquires a fix.</li>
+                <li><strong>2-Minute Wi-Fi Auto-Off &amp; Deep Sleep #2:</strong> While no client is connected to the SoftAP for <strong>120 seconds</strong>, the ESP32-S3 shuts down its Wi-Fi radio (the HTTP server blocks passively in <code>select()</code> using ~0% CPU), finalizes the test trip, and enters deep sleep a second time.</li>
+                <li><strong>Wake #2 — Test Complete:</strong> Move the MPU-6050 again to wake the S3 a second time. Wi-Fi comes back up normally and this page reports <strong>COMPLETED (2 / 2)</strong>.</li>
+              </ol>
+              <p class="card-sub" style="margin-bottom:0;">
+                Note: While the onboard <code>4G</code> DIP switch is set to ON (without an 18650 battery), the SIM7670G stays powered even when <code>GPIO33</code> toggles LOW; the ESP32-S3 itself still drops into full deep sleep.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<script src="/js/app.js"></script>
+</body>
+</html>

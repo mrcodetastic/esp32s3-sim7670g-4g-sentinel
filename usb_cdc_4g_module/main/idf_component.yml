@@ -1,0 +1,5 @@
+dependencies:
+  cmake_utilities: 0.*
+  idf: '>=5.0'
+  iot_usbh_modem:
+    version: '*'

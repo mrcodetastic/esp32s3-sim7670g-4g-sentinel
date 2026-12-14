@@ -1,0 +1,15 @@
+idf_component_register(
+    SRCS
+        "battery_monitor.c"
+        "status_led.c"
+        "mpu6050_sensor.c"
+    INCLUDE_DIRS
+        "include"
+    REQUIRES
+        driver
+        esp_driver_i2c
+        esp_driver_rmt
+        esp_driver_gpio
+        esp_timer
+        esp_hw_support
+)
