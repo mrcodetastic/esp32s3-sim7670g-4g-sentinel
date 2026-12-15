@@ -41,9 +41,9 @@ Connect to the ESP32-S3 SoftAP (default SSID: `ESP-USB-4G`, URL: `http://192.168
 Designed for bench testing, portable 4G hotspot use, SMS management, and AT diagnostics.
 
 ```mermaid
-flowchart LR
+flowchart TD
     Boot["Boot ESP32-S3"] --> Init["Init MAX17048, WS2812B, MPU-6050"]
-    Init --> AP["Start Wi-Fi SoftAP + LwIP NAPT"]
+    Init --> AP["Start Wi-Fi SoftAP"]
     AP --> Modem["Power Modem (GPIO33 HIGH) + USB RNDIS + UART1"]
     Modem --> Steady["Always-On 4G Wi-Fi Router"]
     Steady --> Watchdog["RNDIS Watchdog (DHCP Renew & Soft/Hard Reset)"]
