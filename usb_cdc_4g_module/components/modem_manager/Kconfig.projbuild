@@ -43,12 +43,6 @@ menu "4G Modem Manager Configuration"
         help
             On Waveshare ESP32-S3-SIM7670G-4G, GPIO33 controls the VVBAT MOSFET (HIGH = powered ON, LOW = OFF).
 
-    config MODEM_USB_PPP_ITF_NUM
-        int "SIM7670G USB PPP Interface Number"
-        default 5
-        help
-            USB bInterfaceNumber for SIM7670G Modem/PPP port (default 5 for VID 0x1E0E / PID 0x9011).
-
     config MODEM_DEFAULT_ENABLE_PDP
         bool "Enable Custom PDP Context (APN) by Default"
         default n

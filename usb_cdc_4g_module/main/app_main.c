@@ -2,7 +2,7 @@
  * Waveshare ESP32-S3-SIM7670G-4G Persistent 4G Gateway Firmware (ESP-IDF)
  *
  * Architecture:
- *  - USB Host (GPIO19/20) -> SIM7670G USB PPP (persistent 4G WAN with auto-reconnect watchdog)
+ *  - USB Host (GPIO19/20) -> SIM7670G USB RNDIS (persistent 4G WAN over Ethernet/DHCP + watchdog)
  *  - Dedicated UART1 (TX=GPIO18, RX=GPIO17, DTR=GPIO45, RI=GPIO40 via TXB0104)
  *    -> SIM7670G Main UART (continuous AT command console, cellular telemetry & GNSS polling)
  *  - Wi-Fi SoftAP + LwIP NAPT -> Shares 4G WAN connectivity to Wi-Fi clients
@@ -30,13 +30,13 @@ static const char *TAG = "4g_gateway_main";
 
 static modem_wifi_config_t s_wifi_config = MODEM_WIFI_DEFAULT_CONFIG();
 
-static void on_ppp_ip_changed(bool got_ip, const esp_netif_ip_info_t *ip_info, const esp_netif_dns_info_t *dns_info)
+static void on_wan_ip_changed(bool got_ip, const esp_netif_ip_info_t *ip_info, const esp_netif_dns_info_t *dns_info)
 {
     if (got_ip) {
-        ESP_LOGI(TAG, "4G WAN is UP — syncing SoftAP DNS & NAPT");
+        ESP_LOGI(TAG, "4G RNDIS WAN is UP — syncing SoftAP DNS & NAPT");
         app_wifi_sync_upstream_dns(dns_info);
     } else {
-        ESP_LOGW(TAG, "4G WAN is DOWN — waiting for PPP watchdog recovery");
+        ESP_LOGW(TAG, "4G RNDIS WAN is DOWN — waiting for RNDIS watchdog recovery");
     }
 }
 
@@ -44,7 +44,7 @@ void app_main(void)
 {
     ESP_LOGI(TAG, "================================================");
     ESP_LOGI(TAG, "  ESP32-S3 SIM7670G 4G Network Gateway");
-    ESP_LOGI(TAG, "  USB PPP WAN + Dedicated UART1 AT/GNSS + WebUI");
+    ESP_LOGI(TAG, "  USB RNDIS WAN + Dedicated UART1 AT/GNSS + WebUI");
     ESP_LOGI(TAG, "================================================");
 
     /* 1. Initialize NVS */
@@ -74,8 +74,8 @@ void app_main(void)
              CONFIG_SERVER_IP, CONFIG_EXAMPLE_WEB_USERNAME, CONFIG_EXAMPLE_WEB_PASSWORD);
 #endif
 
-    /* 5. Start Modem Manager (GPIO33 power, UART1 AT/GNSS, persistent USB PPP + watchdog) */
-    modem_manager_register_ip_cb(on_ppp_ip_changed);
+    /* 5. Start Modem Manager (GPIO33 power, UART1 AT/GNSS, persistent USB RNDIS + watchdog) */
+    modem_manager_register_ip_cb(on_wan_ip_changed);
     ESP_ERROR_CHECK(modem_manager_init());
 
     /* 6. Start Trip & Telemetry Logger (LittleFS queue + HTTP/HTTPS periodic push) */
