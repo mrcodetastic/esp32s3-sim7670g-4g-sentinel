@@ -104,8 +104,6 @@ If you bought the **Waveshare ESP32-S3-SIM7670G-4G** expecting their official sa
 6. **DIP Switch Gotchas (`4G`, `USB`, `HUB`)**
    - `4G` DIP **ON** ORs `BAT_SET` directly onto `M2A`'s gate, forcing the SIM7670G permanently ON regardless of `GPIO33` (handy on USB power without a battery, fatal for battery standby).
    - `HUB` DIP **OFF** saves quiescent power in the car, *but* because the `CH343P` (`COM6`) sits downstream of the `CH334F` USB hub, you lose `COM6` flashing/monitoring until you flip `HUB` back **ON**.
-7. **FPC antenna not great**
-   - Performance on different LTE bands differs greatly and I suspect it is due to the antenna. I don't know what the FPC antenna's target bands are, so it might just not be tuned for the ones underperforming.
 
 ---
 
