@@ -1,8 +1,8 @@
 /*
- * Modem Manager: Persistent USB PPP + Dedicated UART1 AT Management + GNSS History
+ * Modem Manager: Persistent USB RNDIS + Dedicated UART1 AT Management + GNSS History
  *
  * Hardware (Waveshare ESP32-S3-SIM7670G-4G):
- *  - Native USB Host (GPIO19/20) -> SIM7670G USB (PPP data channel)
+ *  - Native USB Host (GPIO19/20) -> SIM7670G USB RNDIS (Ethernet/DHCP data channel)
  *  - Dedicated UART1 (TX=GPIO18, RX=GPIO17, DTR=GPIO45, RI=GPIO40 via TXB0104)
  *    -> SIM7670G Main UART (permanent AT command & GNSS management channel)
  *  - GPIO33 -> VVBAT MOSFET via FDC6333C M2A/M2B (HIGH = modem ON, LOW = OFF)

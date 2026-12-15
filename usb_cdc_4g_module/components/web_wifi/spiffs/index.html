@@ -12,7 +12,7 @@
   <aside class="sidebar" id="sidebar">
     <div class="brand">
       <h1>ESP32-S3 4G Gateway</h1>
-      <span>SIM7670G Persistent PPP</span>
+      <span>SIM7670G Persistent RNDIS</span>
     </div>
     <ul class="nav">
       <li><button class="active" data-page="overview">&#9635; System Overview</button></li>
@@ -39,7 +39,7 @@
       <div class="topbar-right">
         <span id="top-clients-badge" class="badge badge-info">AP: 0</span>
         <span id="top-bat-badge" class="badge badge-info">BAT: --</span>
-        <span id="top-ppp-badge" class="badge badge-warn">PPP: --</span>
+        <span id="top-ppp-badge" class="badge badge-warn">RNDIS: --</span>
         <span id="top-sig" class="card-sub">-- dBm</span>
       </div>
     </header>
@@ -66,7 +66,7 @@
             <div class="stat-meta" id="ov-reset">Reset: --</div>
           </div>
           <div class="card">
-            <div class="card-sub">4G PPP Link</div>
+            <div class="card-sub">4G RNDIS Link</div>
             <div class="stat-value" id="ov-ppp-state" style="font-size:1.2rem;">--</div>
             <div class="stat-meta" id="ov-ppp-ip">IP: --</div>
           </div>
@@ -116,7 +116,7 @@
               <div class="kv-row"><span class="kv-k">SoftAP IP / Channel</span><span class="kv-v" id="ov-wifi-ip">--</span></div>
               <div class="kv-row"><span class="kv-k">4G Operator</span><span class="kv-v" id="ov-oper">--</span></div>
               <div class="kv-row"><span class="kv-k">4G Signal</span><span class="kv-v" id="ov-sig">--</span></div>
-              <div class="kv-row"><span class="kv-k">USB PPP Transport</span><span class="kv-v" id="ov-usb">--</span></div>
+              <div class="kv-row"><span class="kv-k">USB RNDIS Transport</span><span class="kv-v" id="ov-usb">--</span></div>
               <div class="kv-row"><span class="kv-k">UART1 AT Channel</span><span class="kv-v" id="ov-uart">--</span></div>
             </div>
           </div>
@@ -226,11 +226,11 @@
         <div class="grid grid-3">
           <div class="card">
             <div class="card-header">
-              <div class="card-title">PPP Connection</div>
+              <div class="card-title">RNDIS Connection</div>
               <span id="net-ppp-badge" class="badge badge-warn">--</span>
             </div>
             <div class="kv-list">
-              <div class="kv-row"><span class="kv-k">PPP Uptime</span><span class="kv-v" id="net-uptime">--</span></div>
+              <div class="kv-row"><span class="kv-k">RNDIS Uptime</span><span class="kv-v" id="net-uptime">--</span></div>
               <div class="kv-row"><span class="kv-k">IP Address</span><span class="kv-v" id="net-ip">--</span></div>
               <div class="kv-row"><span class="kv-k">Netmask</span><span class="kv-v" id="net-mask">--</span></div>
               <div class="kv-row"><span class="kv-k">Gateway</span><span class="kv-v" id="net-gw">--</span></div>
@@ -239,7 +239,7 @@
               <div class="kv-row"><span class="kv-k">Last Disconnect</span><span class="kv-v" id="net-reason">None</span></div>
             </div>
             <div style="margin-top:12px;">
-              <button class="btn btn-secondary btn-sm" id="btn-ppp-reconn">Reconnect PPP</button>
+              <button class="btn btn-secondary btn-sm" id="btn-ppp-reconn">Reconnect RNDIS</button>
             </div>
           </div>
 
@@ -272,8 +272,6 @@
               <div class="kv-row"><span class="kv-k">Default Route Netif</span><span class="kv-v" id="net-def-netif">--</span></div>
               <div class="kv-row"><span class="kv-k">SoftAP NAPT</span><span class="kv-v" id="net-ap-napt">--</span></div>
               <div class="kv-row"><span class="kv-k">IP Forwarded / Err / Drop</span><span class="kv-v" id="net-ip-fw">--</span></div>
-              <div class="kv-row"><span class="kv-k">Received (RX)</span><span class="kv-v" id="net-rx-bytes">--</span></div>
-              <div class="kv-row"><span class="kv-k">Transmitted (TX)</span><span class="kv-v" id="net-tx-bytes">--</span></div>
               <div class="kv-row"><span class="kv-k">RX Packets</span><span class="kv-v" id="net-rx-pkts">--</span></div>
               <div class="kv-row"><span class="kv-k">TX Packets</span><span class="kv-v" id="net-tx-pkts">--</span></div>
             </div>
@@ -306,14 +304,14 @@
             </select>
             <button class="btn btn-primary" id="btn-ping">Run Ping Test</button>
           </div>
-          <div id="ping-output" class="terminal" style="height:120px;">Ready to test connectivity over 4G PPP...</div>
+          <div id="ping-output" class="terminal" style="height:120px;">Ready to test connectivity over 4G RNDIS...</div>
         </div>
       </section>
 
       <!-- ==================== 3. MODEM ADMINISTRATION ==================== -->
       <section class="page" id="page-modem">
         <div class="banner" id="modem-uart-banner">
-          Dedicated Hardware UART1 AT Channel (TX=GPIO18, RX=GPIO17, 115200 baud) — AT commands run independently without interrupting the active USB PPP data connection.
+          Dedicated Hardware UART1 AT Channel (TX=GPIO18, RX=GPIO17, 115200 baud) — AT commands run independently without interrupting the active USB RNDIS data connection.
         </div>
 
         <div class="grid grid-2">
@@ -338,7 +336,7 @@
               <div class="card-title">Modem Control</div>
             </div>
             <p class="card-sub" style="margin-bottom:14px;">
-              Use Soft Reset (AT+CFUN=1,1) to restart the cellular radio stack, or Hard Power Cycle (GPIO33 VVBAT MOSFET) for full recovery. PPP will automatically reconnect afterward.
+              Use Soft Reset (AT+CFUN=1,1) to restart the cellular radio stack, or Hard Power Cycle (GPIO33 VVBAT MOSFET) for full recovery. RNDIS will automatically reconnect afterward.
             </p>
             <div class="row-inline">
               <button class="btn btn-secondary" id="btn-modem-soft-reset">Soft Reset (AT+CFUN=1,1)</button>
@@ -607,7 +605,7 @@
             </div>
 
             <div class="card">
-              <div class="card-header"><div class="card-title">Cellular / 4G PPP Settings</div></div>
+              <div class="card-header"><div class="card-title">Cellular / 4G RNDIS Settings</div></div>
               <label class="field-check" style="margin-bottom:12px;">
                 <input type="checkbox" id="set-pdp-en"> Force custom PDP Context (APN + Auth via LTE re-attach on boot &amp; save)
               </label>
@@ -617,7 +615,7 @@
                   <input id="set-apn" class="input" maxlength="63" placeholder="e.g. uk.lebara.mobi">
                 </div>
                 <div class="field">
-                  <label for="set-apn-auth">PDP / PPP Authentication</label>
+                  <label for="set-apn-auth">PDP Authentication</label>
                   <select id="set-apn-auth" class="input">
                     <option value="0">None</option>
                     <option value="1">PAP</option>
@@ -634,7 +632,7 @@
                 </div>
               </div>
               <label class="field-check">
-                <input type="checkbox" id="set-auto-reconn" checked> Automatic PPP reconnection on link loss
+                <input type="checkbox" id="set-auto-reconn" checked> Automatic RNDIS reconnection on link loss
               </label>
             </div>
 

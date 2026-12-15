@@ -138,7 +138,7 @@
     const c = d.connection;
     document.getElementById('ov-ppp-state').textContent = c.ppp_state.toUpperCase();
     document.getElementById('ov-ppp-ip').textContent = 'IP: ' + (c.ppp_ip || 'Not assigned');
-    setBadge(document.getElementById('top-ppp-badge'), 'PPP: ' + c.ppp_state, pppBadgeClass(c.ppp_state));
+    setBadge(document.getElementById('top-ppp-badge'), 'RNDIS: ' + c.ppp_state, pppBadgeClass(c.ppp_state));
     document.getElementById('top-sig').textContent = c.rssi_dbm ? `${c.rssi_dbm} dBm (${c.signal_pct}%)` : '-- dBm';
 
     document.getElementById('ov-chip').textContent = `${d.chip_model} rev ${d.revision} (${d.cores} cores)`;
@@ -377,7 +377,7 @@
   async function loadNetwork() {
     const d = await api('/api/network');
     setBadge(document.getElementById('net-ppp-badge'), d.ppp_state, pppBadgeClass(d.ppp_state));
-    setBadge(document.getElementById('top-ppp-badge'), 'PPP: ' + d.ppp_state, pppBadgeClass(d.ppp_state));
+    setBadge(document.getElementById('top-ppp-badge'), 'RNDIS: ' + d.ppp_state, pppBadgeClass(d.ppp_state));
 
     document.getElementById('net-uptime').textContent = d.ppp_state === 'connected' ? fmtUptime(d.ppp_uptime_sec) : '--';
     document.getElementById('net-ip').textContent = d.ip || '--';
@@ -412,8 +412,6 @@
     document.getElementById('net-def-netif').textContent = rt.default_netif || '--';
     document.getElementById('net-ap-napt').textContent = rt.ap_napt ? 'Enabled' : 'Disabled';
     document.getElementById('net-ip-fw').textContent = `${rt.ip_fw ?? 0} / ${rt.ip_rterr ?? 0} / ${rt.ip_drop ?? 0}`;
-    document.getElementById('net-rx-bytes').textContent = t.rx_bytes ? fmtBytes(t.rx_bytes) : 'N/A (pkts below)';
-    document.getElementById('net-tx-bytes').textContent = t.tx_bytes ? fmtBytes(t.tx_bytes) : 'N/A (pkts below)';
     document.getElementById('net-rx-pkts').textContent = t.rx_packets.toLocaleString();
     document.getElementById('net-tx-pkts').textContent = t.tx_packets.toLocaleString();
 
@@ -422,7 +420,7 @@
 
   document.getElementById('btn-ppp-reconn').addEventListener('click', async () => {
     await api('/api/network/reconnect', { method: 'POST' });
-    showToast('PPP reconnection triggered');
+    showToast('RNDIS reconnection triggered');
     loadNetwork();
   });
 
@@ -461,7 +459,7 @@
       d.uart_ready ? 'badge-ok' : 'badge-warn');
     document.getElementById('modem-uart-banner').textContent =
       `Dedicated UART${d.uart_port} (TX=GPIO${d.uart_tx_gpio}, RX=GPIO${d.uart_rx_gpio}, ${d.uart_baud} baud) — ` +
-      `AT commands execute independently while USB PPP (${d.ppp_state.toUpperCase()}) stays uninterrupted.`;
+      `AT commands execute independently while USB RNDIS (${d.ppp_state.toUpperCase()}) stays uninterrupted.`;
   }
 
   async function sendAT(cmd) {
@@ -522,7 +520,7 @@
     showToast('Hardware power cycle triggered');
   });
   document.getElementById('btn-modem-clear-apn').addEventListener('click', async () => {
-    if (!confirm('Flush stored CID 1 APN (AT+CFUN=0 -> AT+CGDCONT=1,"IP","" -> AT+CFUN=1) and reconnect PPP?')) return;
+    if (!confirm('Flush stored CID 1 APN (AT+CFUN=0 -> AT+CGDCONT=1,"IP","" -> AT+CFUN=1) and reconnect RNDIS?')) return;
     const btn = document.getElementById('btn-modem-clear-apn');
     btn.disabled = true;
     try {
@@ -549,8 +547,8 @@
       } else {
         devs.forEach((dev, idx) => {
           const matchStr = dev.matched_modem
-            ? `MATCHED (${dev.matched_name}, PPP itf=${dev.matched_ppp_itf})`
-            : 'UNMATCHED (add VID:PID to s_usb_modem_id_list)';
+            ? `MATCHED (${dev.matched_name}, RNDIS itf=${dev.matched_ppp_itf})`
+            : 'NO RNDIS IAD FOUND (ensure modem USB mode is RNDIS)';
           lines.push(`  [${idx}] addr=${dev.dev_addr}  VID=${dev.vid}  PID=${dev.pid}  USB ${dev.usb_version}  bcdDev=${dev.bcd_device}  class=${dev.device_class}`);
           lines.push(`      Status: ${matchStr}`);
           const intfs = dev.interfaces || [];
@@ -565,9 +563,9 @@
       }
 
       lines.push('');
-      lines.push(`=== Firmware Supported Modem VID:PIDs (${sup.length}) ===`);
+      lines.push(`=== Known RNDIS Modem VID:PIDs (${sup.length}, auto-matches any RNDIS IAD) ===`);
       sup.forEach((s) => {
-        lines.push(`  ${s.vid}:${s.pid}  PPP_itf=${s.ppp_itf}  ${s.name}`);
+        lines.push(`  ${s.vid}:${s.pid}  RNDIS_IAD=auto  ${s.name}`);
       });
 
       out.textContent = lines.join('\n');
