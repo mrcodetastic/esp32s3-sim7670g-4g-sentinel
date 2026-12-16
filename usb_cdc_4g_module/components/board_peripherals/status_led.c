@@ -21,6 +21,8 @@ static const char *TAG = "status_led";
 static rmt_channel_handle_t s_led_chan = NULL;
 static rmt_encoder_handle_t s_bytes_encoder = NULL;
 static SemaphoreHandle_t s_mutex = NULL;
+static SemaphoreHandle_t s_rmt_mutex = NULL;
+static uint8_t s_tx_rgb[3] = {0};
 
 static status_led_info_t s_info = {
     .enabled = true,
@@ -38,20 +40,32 @@ static int64_t s_flash_until_ms = 0;
 static uint8_t s_flash_r = 0, s_flash_g = 0, s_flash_b = 0;
 static volatile bool s_paused = false;
 
-static void ws2812_write_rgb(uint8_t r, uint8_t g, uint8_t b)
+static void ws2812_write_rgb_locked(uint8_t r, uint8_t g, uint8_t b)
 {
     if (!s_led_chan || !s_bytes_encoder) {
         return;
     }
-    /* Onboard LED wire order is RGB */
-    uint8_t rgb[3] = { r, g, b };
+    /* Onboard LED wire order is RGB (static buffer outlives any RMT wait timeout) */
+    s_tx_rgb[0] = r;
+    s_tx_rgb[1] = g;
+    s_tx_rgb[2] = b;
     rmt_transmit_config_t tx_cfg = {
         .loop_count = 0,
         .flags.eot_level = 0,
     };
-    if (rmt_transmit(s_led_chan, s_bytes_encoder, rgb, sizeof(rgb), &tx_cfg) == ESP_OK) {
+    if (rmt_transmit(s_led_chan, s_bytes_encoder, s_tx_rgb, sizeof(s_tx_rgb), &tx_cfg) == ESP_OK) {
         rmt_tx_wait_all_done(s_led_chan, 50);
     }
+}
+
+static void ws2812_write_rgb(uint8_t r, uint8_t g, uint8_t b)
+{
+    if (!s_rmt_mutex) {
+        return;
+    }
+    xSemaphoreTake(s_rmt_mutex, portMAX_DELAY);
+    ws2812_write_rgb_locked(r, g, b);
+    xSemaphoreGive(s_rmt_mutex);
 }
 
 static void state_base_color(status_led_state_t st, uint8_t *r, uint8_t *g, uint8_t *b, float *period_sec)
@@ -129,7 +143,13 @@ static void status_led_task(void *arg)
             }
         }
 
-        ws2812_write_rgb(out_r, out_g, out_b);
+        if (s_rmt_mutex) {
+            xSemaphoreTake(s_rmt_mutex, portMAX_DELAY);
+            if (!s_paused) {
+                ws2812_write_rgb_locked(out_r, out_g, out_b);
+            }
+            xSemaphoreGive(s_rmt_mutex);
+        }
         vTaskDelay(pdMS_TO_TICKS(LED_FRAME_MS));
     }
 }
@@ -138,6 +158,12 @@ esp_err_t status_led_init(void)
 {
     if (!s_mutex) {
         s_mutex = xSemaphoreCreateMutex();
+    }
+    if (!s_rmt_mutex) {
+        s_rmt_mutex = xSemaphoreCreateMutex();
+    }
+    if (!s_mutex || !s_rmt_mutex) {
+        return ESP_ERR_NO_MEM;
     }
 
     rmt_tx_channel_config_t tx_cfg = {
@@ -245,7 +271,13 @@ const char *status_led_state_str(status_led_state_t state)
 
 void status_led_pause(bool pause)
 {
-    s_paused = pause;
+    if (s_rmt_mutex) {
+        xSemaphoreTake(s_rmt_mutex, portMAX_DELAY);
+        s_paused = pause;
+        xSemaphoreGive(s_rmt_mutex);
+    } else {
+        s_paused = pause;
+    }
 }
 
 void status_led_set_direct_rgb(uint8_t r, uint8_t g, uint8_t b)

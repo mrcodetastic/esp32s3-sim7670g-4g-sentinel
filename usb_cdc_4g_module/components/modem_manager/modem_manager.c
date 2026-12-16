@@ -575,9 +575,10 @@ esp_err_t modem_manager_send_at(const char *cmd, char *resp_buf, size_t resp_buf
     uart_write_bytes(CONFIG_MODEM_UART_NUM, cmd, strlen(cmd));
     uart_write_bytes(CONFIG_MODEM_UART_NUM, "\r\n", 2);
 
-    char local_buf[1024];
-    char *dst = (resp_buf && resp_buf_len > 1) ? resp_buf : local_buf;
-    size_t dst_cap = (resp_buf && resp_buf_len > 1) ? resp_buf_len : sizeof(local_buf);
+    /* Static discard buffer protected by s_uart_mutex (avoids 1 KB stack allocation per caller) */
+    static char s_discard_buf[1024];
+    char *dst = (resp_buf && resp_buf_len > 1) ? resp_buf : s_discard_buf;
+    size_t dst_cap = (resp_buf && resp_buf_len > 1) ? resp_buf_len : sizeof(s_discard_buf);
     size_t total = 0;
     dst[0] = '\0';
 
@@ -2311,11 +2312,11 @@ esp_err_t modem_manager_sms_send(const char *recipient, const char *message, int
     uint8_t ctrl_z = 0x1A;
     uart_write_bytes(CONFIG_MODEM_UART_NUM, (const char *)&ctrl_z, 1);
 
-    /* Wait up to 40 seconds for +CMGS: <mr> + OK or ERROR/+CMS ERROR */
+    /* Wait up to 15 seconds for +CMGS: <mr> + OK or ERROR/+CMS ERROR */
     memset(rx, 0, sizeof(rx));
     total = 0;
     esp_err_t final_res = ESP_ERR_TIMEOUT;
-    deadline_us = esp_timer_get_time() + 40000000LL;
+    deadline_us = esp_timer_get_time() + 15000000LL;
     while (esp_timer_get_time() < deadline_us && total < sizeof(rx) - 1) {
         int r = uart_read_bytes(CONFIG_MODEM_UART_NUM, (uint8_t *)(rx + total), sizeof(rx) - 1 - total, pdMS_TO_TICKS(100));
         if (r > 0) {

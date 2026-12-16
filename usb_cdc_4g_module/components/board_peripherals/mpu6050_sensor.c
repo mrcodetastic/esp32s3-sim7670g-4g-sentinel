@@ -59,13 +59,15 @@ RTC_DATA_ATTR static float s_gyro_off_z = 0.0f;
 static i2c_master_bus_handle_t s_i2c_bus = NULL;
 static i2c_master_dev_handle_t s_mpu_dev = NULL;
 static SemaphoreHandle_t s_mutex = NULL;
+static SemaphoreHandle_t s_i2c_mutex = NULL;
 
 /* Runtime state */
 static mpu6050_status_t s_status = {0};
-static bool s_auto_sleep_enabled = false;   /* Kept INACTIVE by default as requested */
-static uint32_t s_idle_timeout_sec = DEFAULT_IDLE_SEC;
-static uint8_t s_motion_threshold = DEFAULT_MOT_THR;
-static bool s_recal_requested = false;
+static volatile bool s_auto_sleep_enabled = false;   /* Kept INACTIVE by default as requested */
+static volatile uint32_t s_idle_timeout_sec = DEFAULT_IDLE_SEC;
+static volatile uint8_t s_motion_threshold = DEFAULT_MOT_THR;
+static volatile bool s_recal_requested = false;
+static volatile bool s_sleep_paused = false;
 
 static float s_roll = 0.0f, s_pitch = 0.0f;
 
@@ -184,21 +186,40 @@ static void mpu_reset_motion_state(void)
 /* --------------------------------------------------------------------------
  * Deep-Sleep & Light-Sleep Wake-on-Motion
  * -------------------------------------------------------------------------- */
-static void mpu_arm_wom_and_power_down_modem(void)
+static bool mpu_arm_wom_and_power_down_modem(void)
 {
+    /* Pause 50 Hz sensor task and lock I2C so no concurrent reads collide with WoM setup */
+    s_sleep_paused = true;
+    if (s_i2c_mutex) {
+        xSemaphoreTake(s_i2c_mutex, portMAX_DELAY);
+    }
+
     /* Configure MPU-6050 Low-Power Cycle Mode + 5 Hz High-Pass Filter */
-    mpu_write_reg(REG_PWR_MGMT_1, 0x00);
+    bool ok = true;
+    ok = ok && (mpu_write_reg(REG_PWR_MGMT_1, 0x00) == ESP_OK);
     vTaskDelay(pdMS_TO_TICKS(20));
-    mpu_write_reg(REG_PWR_MGMT_2, 0x00);
-    mpu_write_reg(REG_CONFIG,     0x00);                  /* Disable DLPF for low-power cycle */
-    mpu_write_reg(REG_ACCEL_CONFIG, 0x01);                /* +/-2g + 5 Hz HPF (ignores gravity) */
-    mpu_write_reg(REG_MOT_THR,    s_motion_threshold);    /* 1 LSB = 2 mg */
-    mpu_write_reg(REG_MOT_DUR,    DEFAULT_MOT_DUR);       /* Samples above threshold */
-    mpu_write_reg(REG_INT_PIN_CFG, 0xE0);                 /* INT active LOW, open-drain, latched */
-    mpu_write_reg(REG_INT_ENABLE, 0x40);                  /* Motion Detection Interrupt enable */
-    mpu_write_reg(REG_PWR_MGMT_2, 0x47);                  /* 5 Hz wake freq + gyro X/Y/Z standby */
-    mpu_write_reg(REG_PWR_MGMT_1, 0x28);                  /* Cycle mode ON + temp sensor disabled */
-    mpu_clear_interrupt_flag();
+    ok = ok && (mpu_write_reg(REG_PWR_MGMT_2, 0x00) == ESP_OK);
+    ok = ok && (mpu_write_reg(REG_CONFIG,     0x00) == ESP_OK);                /* Disable DLPF for low-power cycle */
+    ok = ok && (mpu_write_reg(REG_ACCEL_CONFIG, 0x01) == ESP_OK);              /* +/-2g + 5 Hz HPF (ignores gravity) */
+    ok = ok && (mpu_write_reg(REG_MOT_THR,    s_motion_threshold) == ESP_OK);  /* 1 LSB = 2 mg */
+    ok = ok && (mpu_write_reg(REG_MOT_DUR,    DEFAULT_MOT_DUR) == ESP_OK);     /* Samples above threshold */
+    ok = ok && (mpu_write_reg(REG_INT_PIN_CFG, 0xE0) == ESP_OK);               /* INT active LOW, open-drain, latched */
+    ok = ok && (mpu_write_reg(REG_INT_ENABLE, 0x40) == ESP_OK);                /* Motion Detection Interrupt enable */
+    ok = ok && (mpu_write_reg(REG_PWR_MGMT_2, 0x47) == ESP_OK);                /* 5 Hz wake freq + gyro X/Y/Z standby */
+    ok = ok && (mpu_write_reg(REG_PWR_MGMT_1, 0x28) == ESP_OK);                /* Cycle mode ON + temp sensor disabled */
+    if (ok) {
+        mpu_clear_interrupt_flag();
+    }
+
+    if (s_i2c_mutex) {
+        xSemaphoreGive(s_i2c_mutex);
+    }
+
+    if (!ok) {
+        ESP_LOGE(TAG, "Failed to arm MPU-6050 Wake-on-Motion over I2C — aborting sleep to prevent bricking");
+        s_sleep_paused = false;
+        return false;
+    }
 
     /* Power down SIM7670G VVBAT MOSFET (GPIO33 LOW = OFF) to save battery during sleep */
     gpio_set_level(GPIO_NUM_33, 0);
@@ -209,13 +230,16 @@ static void mpu_arm_wom_and_power_down_modem(void)
     rtc_gpio_pullup_en(MPU6050_INT_GPIO);
     rtc_gpio_pulldown_dis(MPU6050_INT_GPIO);
     esp_sleep_enable_ext0_wakeup(MPU6050_INT_GPIO, 0);
+    return true;
 }
 
 void mpu6050_enter_deep_sleep_wom(void)
 {
     ESP_LOGI(TAG, "Arming MPU-6050 Wake-on-Motion (thr=%u, INT=GPIO%d) and entering deep sleep...",
              (unsigned)s_motion_threshold, MPU6050_INT_GPIO);
-    mpu_arm_wom_and_power_down_modem();
+    if (!mpu_arm_wom_and_power_down_modem()) {
+        return;
+    }
     esp_deep_sleep_start();
 }
 
@@ -223,7 +247,9 @@ void mpu6050_enter_light_sleep_wom(bool (*pulse_cb)(void), uint32_t sleep_interv
 {
     ESP_LOGI(TAG, "Arming MPU-6050 Wake-on-Motion (thr=%u, INT=GPIO%d) and entering Light Sleep (pulse every %ums)...",
              (unsigned)s_motion_threshold, MPU6050_INT_GPIO, (unsigned)sleep_interval_ms);
-    mpu_arm_wom_and_power_down_modem();
+    if (!mpu_arm_wom_and_power_down_modem()) {
+        return;
+    }
 
     if (sleep_interval_ms < 500) sleep_interval_ms = 500;
 
@@ -232,7 +258,7 @@ void mpu6050_enter_light_sleep_wom(bool (*pulse_cb)(void), uint32_t sleep_interv
         if (pulse_cb && pulse_cb()) {
             break; /* Motion detected during pulse */
         }
-        if (gpio_get_level(MPU6050_INT_GPIO) == 0) {
+        if (rtc_gpio_get_level(MPU6050_INT_GPIO) == 0) {
             break;
         }
 
@@ -241,12 +267,13 @@ void mpu6050_enter_light_sleep_wom(bool (*pulse_cb)(void), uint32_t sleep_interv
         esp_light_sleep_start();
 
         esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-        if (cause == ESP_SLEEP_WAKEUP_EXT0 || gpio_get_level(MPU6050_INT_GPIO) == 0) {
+        if (cause == ESP_SLEEP_WAKEUP_EXT0 || rtc_gpio_get_level(MPU6050_INT_GPIO) == 0) {
             break;
         }
     }
 
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    s_sleep_paused = false;
     ESP_LOGI(TAG, "MPU-6050 motion detected during Light Sleep — waking up!");
 }
 
@@ -260,10 +287,19 @@ static void mpu6050_task(void *arg)
     int64_t last_motion_us = last_us;
 
     while (1) {
+        if (s_sleep_paused) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
         if (s_recal_requested) {
             s_recal_requested = false;
-            mpu_calibrate_gyro_internal(200);
-            mpu_reset_motion_state();
+            if (s_i2c_mutex) xSemaphoreTake(s_i2c_mutex, portMAX_DELAY);
+            if (!s_sleep_paused) {
+                mpu_calibrate_gyro_internal(200);
+                mpu_reset_motion_state();
+            }
+            if (s_i2c_mutex) xSemaphoreGive(s_i2c_mutex);
             last_us = esp_timer_get_time();
             last_motion_us = last_us;
         }
@@ -274,7 +310,13 @@ static void mpu6050_task(void *arg)
 
         if (dt > 0.0f && dt < 0.5f) {
             float ax, ay, az, gx, gy, gz, tc;
-            if (mpu_read_imu(&ax, &ay, &az, &gx, &gy, &gz, &tc)) {
+            bool read_ok = false;
+            if (s_i2c_mutex) xSemaphoreTake(s_i2c_mutex, portMAX_DELAY);
+            if (!s_sleep_paused) {
+                read_ok = mpu_read_imu(&ax, &ay, &az, &gx, &gy, &gz, &tc);
+            }
+            if (s_i2c_mutex) xSemaphoreGive(s_i2c_mutex);
+            if (read_ok) {
                 float accel_roll  = atan2f(ay, az);
                 float accel_pitch = atan2f(-ax, sqrtf(ay * ay + az * az));
 
@@ -337,6 +379,12 @@ esp_err_t mpu6050_init(void)
 {
     if (!s_mutex) {
         s_mutex = xSemaphoreCreateMutex();
+    }
+    if (!s_i2c_mutex) {
+        s_i2c_mutex = xSemaphoreCreateMutex();
+    }
+    if (!s_mutex || !s_i2c_mutex) {
+        return ESP_ERR_NO_MEM;
     }
 
     esp_sleep_wakeup_cause_t wake_cause = esp_sleep_get_wakeup_cause();

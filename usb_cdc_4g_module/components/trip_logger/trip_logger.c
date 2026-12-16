@@ -21,6 +21,7 @@
 
 #include "cJSON.h"
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
 #include "esp_attr.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
@@ -55,7 +56,7 @@ static const char *TAG = "trip_logger";
 #define EV_PUSH_NOW_BIT         BIT0
 
 /* Sleep & Wake-Up Test state preserved in RTC Slow RAM across deep sleep */
-RTC_DATA_ATTR static uint32_t s_rtc_sleep_test_phase = SLEEP_TEST_IDLE;
+RTC_DATA_ATTR static volatile uint32_t s_rtc_sleep_test_phase = SLEEP_TEST_IDLE;
 RTC_DATA_ATTR static uint32_t s_rtc_sleep_test_wakes = 0;
 RTC_DATA_ATTR static bool s_rtc_sleep_test_gps_fixed = false;
 RTC_DATA_ATTR static bool s_rtc_sleep_test_wifi_off = false;
@@ -67,9 +68,15 @@ static EventGroupHandle_t s_push_evg = NULL;
 
 static trip_logger_config_t s_cfg;
 static trip_logger_status_t s_status;
-static uint32_t s_sleep_test_wifi_idle_sec = 0;
-static int s_sleep_test_ap_clients = 0;
+static volatile uint32_t s_sleep_test_wifi_idle_sec = 0;
+static volatile int s_sleep_test_ap_clients = 0;
 static bool s_sleep_test_woken_by_mpu = false;
+static volatile bool s_entering_sleep = false;
+
+/* In-memory queue accounting (protected by s_queue_mutex) */
+static uint32_t s_queue_records = 0;
+static uint32_t s_queue_bytes = 0;
+static uint32_t s_queue_generation = 0;
 
 /* Active trip runtime tracking */
 static uint32_t s_trip_counter = 0;
@@ -272,6 +279,17 @@ static void persist_trip_counter(uint32_t cnt)
 /* --------------------------------------------------------------------------
  * LittleFS Persistent Queue (/spiffs/trip_queue.jsonl)
  * -------------------------------------------------------------------------- */
+static void sync_queue_stats_to_status(uint32_t lines, uint32_t bytes)
+{
+    s_queue_records = lines;
+    s_queue_bytes = bytes;
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    s_status.queued_records = lines;
+    s_status.queue_bytes = bytes;
+    xSemaphoreGive(s_state_mutex);
+}
+
+/* Full scan used only once at boot (and recovery) to initialize in-memory counters */
 static void refresh_queue_stats_locked(void)
 {
     uint32_t lines = 0;
@@ -281,17 +299,17 @@ static void refresh_queue_stats_locked(void)
         bytes = (uint32_t)st.st_size;
         FILE *f = fopen(QUEUE_FILE_PATH, "r");
         if (f) {
-            int ch;
-            while ((ch = fgetc(f)) != EOF) {
-                if (ch == '\n') lines++;
+            uint8_t buf[512];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+                for (size_t i = 0; i < n; i++) {
+                    if (buf[i] == '\n') lines++;
+                }
             }
             fclose(f);
         }
     }
-    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-    s_status.queued_records = lines;
-    s_status.queue_bytes = bytes;
-    xSemaphoreGive(s_state_mutex);
+    sync_queue_stats_to_status(lines, bytes);
 }
 
 static esp_err_t queue_append_json_line(const char *json_line)
@@ -300,9 +318,9 @@ static esp_err_t queue_append_json_line(const char *json_line)
 
     xSemaphoreTake(s_queue_mutex, portMAX_DELAY);
 
-    struct stat st;
-    if (stat(QUEUE_FILE_PATH, &st) == 0 && st.st_size >= QUEUE_MAX_BYTES) {
-        ESP_LOGW(TAG, "LittleFS trip queue reached %u byte cap — dropping oldest would be needed; skipping append",
+    size_t len = strlen(json_line);
+    if (s_queue_bytes + len + 1 >= QUEUE_MAX_BYTES) {
+        ESP_LOGW(TAG, "LittleFS trip queue reached %u byte cap — skipping append",
                  (unsigned)QUEUE_MAX_BYTES);
         xSemaphoreGive(s_queue_mutex);
         return ESP_ERR_NO_MEM;
@@ -314,26 +332,38 @@ static esp_err_t queue_append_json_line(const char *json_line)
         xSemaphoreGive(s_queue_mutex);
         return ESP_FAIL;
     }
-    size_t len = strlen(json_line);
-    fwrite(json_line, 1, len, f);
-    fputc('\n', f);
-    fclose(f);
+    bool write_ok = (fwrite(json_line, 1, len, f) == len) && (fputc('\n', f) != EOF);
+    int close_res = fclose(f);
+    if (!write_ok || close_res != 0) {
+        ESP_LOGE(TAG, "Failed writing record to %s (write_ok=%d, close=%d)",
+                 QUEUE_FILE_PATH, write_ok ? 1 : 0, close_res);
+        refresh_queue_stats_locked();
+        xSemaphoreGive(s_queue_mutex);
+        return ESP_FAIL;
+    }
 
-    refresh_queue_stats_locked();
+    sync_queue_stats_to_status(s_queue_records + 1, s_queue_bytes + (uint32_t)(len + 1));
     xSemaphoreGive(s_queue_mutex);
     return ESP_OK;
 }
 
-/* Remove the first `lines_to_drop` lines from QUEUE_FILE_PATH */
-static esp_err_t queue_drop_first_lines(uint32_t lines_to_drop)
+/* Remove the first `lines_to_drop` newline-terminated records from QUEUE_FILE_PATH */
+static esp_err_t queue_drop_first_lines(uint32_t lines_to_drop, uint32_t expected_gen)
 {
     if (lines_to_drop == 0) return ESP_OK;
 
     xSemaphoreTake(s_queue_mutex, portMAX_DELAY);
 
+    if (s_queue_generation != expected_gen) {
+        ESP_LOGW(TAG, "Queue was cleared while upload was in flight — skipping drop of %u lines",
+                 (unsigned)lines_to_drop);
+        xSemaphoreGive(s_queue_mutex);
+        return ESP_OK;
+    }
+
     FILE *in = fopen(QUEUE_FILE_PATH, "r");
     if (!in) {
-        refresh_queue_stats_locked();
+        sync_queue_stats_to_status(0, 0);
         xSemaphoreGive(s_queue_mutex);
         return ESP_OK;
     }
@@ -345,28 +375,68 @@ static esp_err_t queue_drop_first_lines(uint32_t lines_to_drop)
         return ESP_FAIL;
     }
 
-    char line[1024];
+    const size_t line_buf_sz = 2048;
+    char *line = psram_alloc(line_buf_sz);
+    if (!line) {
+        fclose(in);
+        fclose(out);
+        unlink(QUEUE_TMP_PATH);
+        xSemaphoreGive(s_queue_mutex);
+        return ESP_ERR_NO_MEM;
+    }
+
     uint32_t skipped = 0;
     uint32_t kept = 0;
-    while (fgets(line, sizeof(line), in) != NULL) {
+    uint32_t kept_bytes = 0;
+    bool io_err = false;
+    while (fgets(line, (int)line_buf_sz, in) != NULL) {
+        size_t chunk_len = strlen(line);
+        bool ends_nl = (chunk_len > 0 && line[chunk_len - 1] == '\n');
         if (skipped < lines_to_drop) {
-            skipped++;
+            if (ends_nl) {
+                skipped++;
+            }
             continue;
         }
-        fputs(line, out);
-        kept++;
+        if (fwrite(line, 1, chunk_len, out) != chunk_len) {
+            io_err = true;
+            break;
+        }
+        kept_bytes += (uint32_t)chunk_len;
+        if (ends_nl) {
+            kept++;
+        }
     }
+    if (ferror(in)) {
+        io_err = true;
+    }
+    free(line);
     fclose(in);
-    fclose(out);
-
-    unlink(QUEUE_FILE_PATH);
-    if (kept > 0) {
-        rename(QUEUE_TMP_PATH, QUEUE_FILE_PATH);
-    } else {
-        unlink(QUEUE_TMP_PATH);
+    if (fclose(out) != 0) {
+        io_err = true;
     }
 
-    refresh_queue_stats_locked();
+    if (io_err) {
+        ESP_LOGE(TAG, "Error compacting %s — keeping original queue intact", QUEUE_FILE_PATH);
+        unlink(QUEUE_TMP_PATH);
+        xSemaphoreGive(s_queue_mutex);
+        return ESP_FAIL;
+    }
+
+    if (kept > 0) {
+        unlink(QUEUE_FILE_PATH);
+        if (rename(QUEUE_TMP_PATH, QUEUE_FILE_PATH) != 0) {
+            ESP_LOGE(TAG, "Failed to rename %s -> %s", QUEUE_TMP_PATH, QUEUE_FILE_PATH);
+            xSemaphoreGive(s_queue_mutex);
+            return ESP_FAIL;
+        }
+        sync_queue_stats_to_status(kept, kept_bytes);
+    } else {
+        unlink(QUEUE_FILE_PATH);
+        unlink(QUEUE_TMP_PATH);
+        sync_queue_stats_to_status(0, 0);
+    }
+
     xSemaphoreGive(s_queue_mutex);
     return ESP_OK;
 }
@@ -755,48 +825,86 @@ static void trip_sampler_task(void *arg)
 /* --------------------------------------------------------------------------
  * HTTP / HTTPS Periodic Push Task
  * -------------------------------------------------------------------------- */
-static esp_err_t push_one_batch(const trip_logger_config_t *cfg, uint32_t *out_sent_count)
+static esp_err_t push_one_batch(const trip_logger_config_t *cfg, uint32_t *out_sent_count, bool *out_has_more)
 {
     if (out_sent_count) *out_sent_count = 0;
+    if (out_has_more) *out_has_more = false;
 
+    const size_t line_buf_sz = 2048;
     char *payload = psram_alloc(PUSH_PAYLOAD_BUF_SIZE);
-    if (!payload) {
+    char *line = psram_alloc(line_buf_sz);
+    if (!payload || !line) {
+        free(payload);
+        free(line);
         return ESP_ERR_NO_MEM;
     }
 
-    uint32_t batch_lines = 0;
+    /* Safely JSON-escape device_id */
+    cJSON *dev_str = cJSON_CreateString(cfg->device_id);
+    char *dev_json = dev_str ? cJSON_PrintUnformatted(dev_str) : NULL;
+    if (dev_str) cJSON_Delete(dev_str);
+
     size_t pos = (size_t)snprintf(payload, PUSH_PAYLOAD_BUF_SIZE,
-                                  "{\"device_id\":\"%s\",\"records\":[", cfg->device_id);
+                                  "{\"device_id\":%s,\"records\":[",
+                                  dev_json ? dev_json : "\"esp32-4g-tracker\"");
+    if (dev_json) cJSON_free(dev_json);
+
+    uint32_t lines_read = 0;
+    uint32_t valid_records = 0;
+    uint32_t queue_gen = 0;
+    bool has_more = false;
 
     xSemaphoreTake(s_queue_mutex, portMAX_DELAY);
+    queue_gen = s_queue_generation;
     FILE *f = fopen(QUEUE_FILE_PATH, "r");
     if (f) {
-        char line[1024];
-        while (batch_lines < PUSH_BATCH_MAX_RECORDS && fgets(line, sizeof(line), f) != NULL) {
+        while (valid_records < PUSH_BATCH_MAX_RECORDS && fgets(line, (int)line_buf_sz, f) != NULL) {
             size_t len = strlen(line);
+            bool truncated = (len == line_buf_sz - 1 && line[len - 1] != '\n');
+            if (truncated) {
+                /* Drain remainder of oversized line so line boundaries stay aligned */
+                int ch;
+                while ((ch = fgetc(f)) != EOF && ch != '\n') {}
+                lines_read++;
+                continue;
+            }
             while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) {
                 line[--len] = '\0';
             }
             if (len < 2) {
-                batch_lines++; /* skip blank/corrupt line */
+                lines_read++; /* discard blank/corrupt line without sending */
                 continue;
             }
             if (pos + len + 8 >= PUSH_PAYLOAD_BUF_SIZE) {
+                has_more = true;
                 break;
             }
-            if (batch_lines > 0 && payload[pos - 1] != '[') {
+            if (valid_records > 0) {
                 payload[pos++] = ',';
             }
             memcpy(payload + pos, line, len);
             pos += len;
-            batch_lines++;
+            valid_records++;
+            lines_read++;
+        }
+        if (!has_more && !feof(f)) {
+            int peek = fgetc(f);
+            if (peek != EOF) {
+                has_more = true;
+            }
         }
         fclose(f);
     }
     xSemaphoreGive(s_queue_mutex);
+    free(line);
 
-    if (batch_lines == 0) {
+    if (out_has_more) *out_has_more = has_more;
+
+    if (valid_records == 0) {
         free(payload);
+        if (lines_read > 0) {
+            queue_drop_first_lines(lines_read, queue_gen);
+        }
         return ESP_OK;
     }
 
@@ -840,17 +948,17 @@ static esp_err_t push_one_batch(const trip_logger_config_t *cfg, uint32_t *out_s
 
     uint32_t now_s = (uint32_t)(esp_timer_get_time() / 1000000LL);
     if (err == ESP_OK && status_code >= 200 && status_code < 300) {
-        queue_drop_first_lines(batch_lines);
+        queue_drop_first_lines(lines_read, queue_gen);
         xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-        s_status.total_pushed_records += batch_lines;
+        s_status.total_pushed_records += valid_records;
         s_status.push_success_count++;
         s_status.last_http_status = status_code;
         s_status.last_push_uptime_sec = now_s;
         s_status.last_push_error[0] = '\0';
         xSemaphoreGive(s_state_mutex);
         status_led_flash(0, 180, 255, 200);
-        ESP_LOGI(TAG, "Pushed %u records to %s (HTTP %d)", (unsigned)batch_lines, cfg->endpoint_url, status_code);
-        if (out_sent_count) *out_sent_count = batch_lines;
+        ESP_LOGI(TAG, "Pushed %u records to %s (HTTP %d)", (unsigned)valid_records, cfg->endpoint_url, status_code);
+        if (out_sent_count) *out_sent_count = valid_records;
         return ESP_OK;
     }
 
@@ -874,11 +982,22 @@ static esp_err_t push_one_batch(const trip_logger_config_t *cfg, uint32_t *out_s
 static void trip_push_task(void *arg)
 {
     (void)arg;
-    ESP_LOGI(TAG, "Trip HTTP/HTTPS push task started (uploads on trip completion or manual Push Now)");
+    ESP_LOGI(TAG, "Trip HTTP/HTTPS push task started (uploads on trip completion, manual Push Now, or retry backoff)");
+
+    uint32_t backoff_sec = 15;
 
     while (1) {
-        /* Event-driven only: wait until a trip completes (or manual Push Now is triggered) */
-        xEventGroupWaitBits(s_push_evg, EV_PUSH_NOW_BIT, pdTRUE, pdFALSE, portMAX_DELAY);
+        /* If records remain queued, retry on backoff; otherwise wait indefinitely for next trigger */
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        uint32_t pending = s_status.queued_records;
+        bool has_url = (s_cfg.endpoint_url[0] != '\0');
+        xSemaphoreGive(s_state_mutex);
+
+        TickType_t wait_ticks = (pending > 0 && has_url) ? pdMS_TO_TICKS(backoff_sec * 1000U) : portMAX_DELAY;
+        EventBits_t bits = xEventGroupWaitBits(s_push_evg, EV_PUSH_NOW_BIT, pdTRUE, pdFALSE, wait_ticks);
+        if (bits & EV_PUSH_NOW_BIT) {
+            backoff_sec = 15;
+        }
 
         trip_logger_config_t cfg;
         trip_logger_get_config(&cfg);
@@ -896,17 +1015,30 @@ static void trip_push_task(void *arg)
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
             strlcpy(s_status.last_push_error, "Deferred: 4G PPP not connected", sizeof(s_status.last_push_error));
             xSemaphoreGive(s_state_mutex);
+            if (backoff_sec < 120) backoff_sec = (backoff_sec * 2 > 120) ? 120 : (backoff_sec * 2);
             continue;
         }
 
-        /* Drain all queued batches for the completed trip until queue is empty or an error occurs */
+        /* Drain queued batches until empty or an error occurs */
+        bool push_failed = false;
         for (int b = 0; b < 50; b++) {
             uint32_t sent = 0;
-            esp_err_t res = push_one_batch(&cfg, &sent);
-            if (res != ESP_OK || sent < PUSH_BATCH_MAX_RECORDS) {
+            bool has_more = false;
+            esp_err_t res = push_one_batch(&cfg, &sent, &has_more);
+            if (res != ESP_OK) {
+                push_failed = true;
+                break;
+            }
+            if (!has_more) {
                 break;
             }
             vTaskDelay(pdMS_TO_TICKS(200));
+        }
+
+        if (push_failed) {
+            if (backoff_sec < 120) backoff_sec = (backoff_sec * 2 > 120) ? 120 : (backoff_sec * 2);
+        } else {
+            backoff_sec = 15;
         }
     }
 }
@@ -923,7 +1055,7 @@ static bool orange_sleep_pulse_cb(void)
 
     /* Fade in (1 s) */
     for (int i = 1; i <= steps; i++) {
-        if (gpio_get_level(MPU6050_INT_GPIO) == 0) {
+        if (rtc_gpio_get_level(MPU6050_INT_GPIO) == 0) {
             status_led_set_direct_rgb(0, 0, 0);
             return true;
         }
@@ -935,7 +1067,7 @@ static bool orange_sleep_pulse_cb(void)
 
     /* Fade out (1 s) */
     for (int i = steps - 1; i >= 0; i--) {
-        if (gpio_get_level(MPU6050_INT_GPIO) == 0) {
+        if (rtc_gpio_get_level(MPU6050_INT_GPIO) == 0) {
             status_led_set_direct_rgb(0, 0, 0);
             return true;
         }
@@ -951,8 +1083,18 @@ static bool orange_sleep_pulse_cb(void)
 
 static void enter_lowest_power_deep_sleep(void)
 {
+    if (s_entering_sleep) {
+        return;
+    }
+    s_entering_sleep = true;
+
     trip_logger_config_t cfg;
     trip_logger_get_config(&cfg);
+
+    /* Wait for any in-flight LittleFS queue append/compaction to finish before cutting power */
+    if (s_queue_mutex) {
+        xSemaphoreTake(s_queue_mutex, portMAX_DELAY);
+    }
 
     esp_wifi_stop();
     status_led_pause(true);
@@ -968,6 +1110,12 @@ static void enter_lowest_power_deep_sleep(void)
     } else {
         ESP_LOGI(TAG, "Entering ESP32-S3 lowest-power Deep Sleep (LED OFF, MPU INT=GPIO21)...");
         mpu6050_enter_deep_sleep_wom();
+        /* Only reached if WoM arming failed; release mutex and restore LED/flag */
+        if (s_queue_mutex) {
+            xSemaphoreGive(s_queue_mutex);
+        }
+        status_led_pause(false);
+        s_entering_sleep = false;
     }
 }
 
@@ -1048,11 +1196,17 @@ esp_err_t trip_logger_init(void)
     agg_reset();
 
     xSemaphoreTake(s_queue_mutex, portMAX_DELAY);
+    /* Recover compacted temp queue if power was lost between unlink and rename */
+    struct stat st_q, st_tmp;
+    if (stat(QUEUE_FILE_PATH, &st_q) != 0 && stat(QUEUE_TMP_PATH, &st_tmp) == 0) {
+        ESP_LOGW(TAG, "Recovering %s -> %s after interrupted compaction", QUEUE_TMP_PATH, QUEUE_FILE_PATH);
+        rename(QUEUE_TMP_PATH, QUEUE_FILE_PATH);
+    }
     refresh_queue_stats_locked();
     xSemaphoreGive(s_queue_mutex);
 
     xTaskCreate(trip_sampler_task, "trip_sampler", 4096, NULL, 4, NULL);
-    xTaskCreate(trip_push_task, "trip_push", 6144, NULL, 4, NULL);
+    xTaskCreate(trip_push_task, "trip_push", 10240, NULL, 4, NULL);
 
     /* Advance Sleep & Wake-Up Test state machine if woken from deep or light sleep */
     esp_sleep_wakeup_cause_t wake = esp_sleep_get_wakeup_cause();
@@ -1142,9 +1296,10 @@ esp_err_t trip_logger_clear_queue(void)
 {
     if (!s_queue_mutex) return ESP_ERR_INVALID_STATE;
     xSemaphoreTake(s_queue_mutex, portMAX_DELAY);
+    s_queue_generation++;
     unlink(QUEUE_FILE_PATH);
     unlink(QUEUE_TMP_PATH);
-    refresh_queue_stats_locked();
+    sync_queue_stats_to_status(0, 0);
     xSemaphoreGive(s_queue_mutex);
     ESP_LOGI(TAG, "LittleFS trip queue cleared");
     return ESP_OK;
