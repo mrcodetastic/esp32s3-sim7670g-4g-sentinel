@@ -43,13 +43,13 @@ static void ws2812_write_rgb(uint8_t r, uint8_t g, uint8_t b)
     if (!s_led_chan || !s_bytes_encoder) {
         return;
     }
-    /* WS2812B wire order is GRB */
-    uint8_t grb[3] = { g, r, b };
+    /* Onboard LED wire order is RGB */
+    uint8_t rgb[3] = { r, g, b };
     rmt_transmit_config_t tx_cfg = {
         .loop_count = 0,
         .flags.eot_level = 0,
     };
-    if (rmt_transmit(s_led_chan, s_bytes_encoder, grb, sizeof(grb), &tx_cfg) == ESP_OK) {
+    if (rmt_transmit(s_led_chan, s_bytes_encoder, rgb, sizeof(rgb), &tx_cfg) == ESP_OK) {
         rmt_tx_wait_all_done(s_led_chan, 50);
     }
 }
