@@ -255,15 +255,17 @@ static cJSON *read_json_body(httpd_req_t *req)
         return NULL;
     }
     int received = 0;
+    int timeout_retries = 0;
     while (received < total_len) {
         int r = httpd_req_recv(req, buf + received, total_len - received);
         if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeout_retries <= 3) {
                 continue;
             }
             free(buf);
             return NULL;
         }
+        timeout_retries = 0;
         received += r;
     }
     buf[received] = '\0';

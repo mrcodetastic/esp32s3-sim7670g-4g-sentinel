@@ -2,7 +2,7 @@
  * Modem Manager Implementation
  *
  * Dedicated UART1 (TX=GPIO18, RX=GPIO17) for continuous AT management & GNSS
- * Native USB Host (GPIO19/20) for persistent 4G PPP data connectivity
+ * Native USB Host (GPIO19/20) for persistent 4G RNDIS Ethernet/DHCP data connectivity
  */
 
 #include <stdio.h>
@@ -26,7 +26,6 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
-#include "esp_netif_ppp.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -37,8 +36,9 @@
 #include "ping/ping_sock.h"
 
 #include "iot_eth.h"
+#include "iot_eth_netif_glue.h"
 #include "iot_usbh_cdc.h"
-#include "iot_usbh_modem.h"
+#include "iot_usbh_rndis.h"
 
 #include "modem_manager.h"
 #include "status_led.h"
@@ -53,48 +53,39 @@ static const char *TAG = "modem_mgr";
 #define WATCHDOG_RECONNECT_BIT  BIT0
 #define WATCHDOG_GOT_IP_BIT     BIT1
 #define WATCHDOG_LOST_IP_BIT    BIT2
-#define WATCHDOG_PPP_ERR_BIT    BIT3
 #define WATCHDOG_USB_DISC_BIT   BIT4
 
-/* Supported SIMCom USB modem IDs (SIM7670G / A7670 / SIM7600 series)
- * at_itf_num = -1 because AT management runs over the dedicated hardware UART1! */
-static const usb_modem_id_t s_usb_modem_id_list[] = {
-    /* =========================================================================
-     * IMPORTANT / DO NOT REMOVE:
-     * VID 0x05C6 (Qualcomm) / PID 0x9330, Modem/PPP Interface #6 is the exact
-     * USB ID for the **SIM7670G-MNGV** (Qualcomm QCX216) hardware revision!
-     * ========================================================================= */
+/* USB IAD descriptor constants for RNDIS auto-detection (matches iot_usbh_rndis_descriptor.c) */
+#define RNDIS_IAD_SUBCLASS_COMMON  0x04
+#define RNDIS_IAD_PROTO_RNDIS      0x01
+#define RNDIS_WL_SUBCLASS_RF       0x01
+#define RNDIS_WL_PROTO_RNDIS       0x03
+
+/* Known SIMCom / Qualcomm RNDIS USB IDs for Web UI identification.
+ * iot_usbh_rndis itself matches any attached USB device exposing a valid RNDIS IAD. */
+typedef struct {
+    uint16_t vid;
+    uint16_t pid;
+    const char *name;
+} rndis_known_usb_id_t;
+
+static const rndis_known_usb_id_t s_known_usb_id_list[] = {
+    {0x05C6, 0x9330, "SIMCOM SIM7670G-MNGV RNDIS (05C6:9330)"},
+    {0x1E0E, 0x9011, "SIMCOM SIM7670G / A7670 RNDIS (9011)"},
+    {0x1E0E, 0x9001, "SIMCOM SIM7600 / SIM7670 (9001)"},
+    {0x1E0E, 0x901E, "SIMCOM SIM7670G / A7670 (901E)"},
+    {0x1E0E, 0x9018, "SIMCOM SIM7670G / A7670 (9018)"},
+    {0, 0, NULL},
+};
+
+/* Wildcard match list for iot_usbh_rndis (auto-detects RNDIS IAD on any SIM7670G revision) */
+static const usb_device_match_id_t s_rndis_match_id_list[] = {
     {
-        .match_id = {USB_DEVICE_ID_MATCH_VID_PID, 0x05C6, 0x9330},
-        .modem_itf_num = 6,
-        .at_itf_num = -1,
-        .name = "SIMCOM SIM7670G-MNGV (05C6:9330)",
+        .match_flags = USB_DEVICE_ID_MATCH_VENDOR | USB_DEVICE_ID_MATCH_PRODUCT,
+        .idVendor = USB_DEVICE_VENDOR_ANY,
+        .idProduct = USB_DEVICE_PRODUCT_ANY,
     },
-    {
-        .match_id = {USB_DEVICE_ID_MATCH_VID_PID, 0x1E0E, 0x9011},
-        .modem_itf_num = CONFIG_MODEM_USB_PPP_ITF_NUM,
-        .at_itf_num = -1,
-        .name = "SIMCOM SIM7670G / A7670 (9011)",
-    },
-    {
-        .match_id = {USB_DEVICE_ID_MATCH_VID_PID, 0x1E0E, 0x9001},
-        .modem_itf_num = 3,
-        .at_itf_num = -1,
-        .name = "SIMCOM SIM7600 / SIM7670 (9001)",
-    },
-    {
-        .match_id = {USB_DEVICE_ID_MATCH_VID_PID, 0x1E0E, 0x901E},
-        .modem_itf_num = CONFIG_MODEM_USB_PPP_ITF_NUM,
-        .at_itf_num = -1,
-        .name = "SIMCOM SIM7670G / A7670 (901E)",
-    },
-    {
-        .match_id = {USB_DEVICE_ID_MATCH_VID_PID, 0x1E0E, 0x9018},
-        .modem_itf_num = CONFIG_MODEM_USB_PPP_ITF_NUM,
-        .at_itf_num = -1,
-        .name = "SIMCOM SIM7670G / A7670 (9018)",
-    },
-    {.match_id = {0}},
+    {0},
 };
 
 static SemaphoreHandle_t s_uart_mutex = NULL;
@@ -104,7 +95,10 @@ static EventGroupHandle_t s_watchdog_evg = NULL;
 static modem_settings_t s_settings;
 static modem_status_t s_status;
 static int64_t s_ppp_connected_since_us = 0;
-static bool s_modem_installed = false;
+static iot_eth_driver_t *s_rndis_drv = NULL;
+static iot_eth_handle_t s_eth_handle = NULL;
+static iot_eth_netif_glue_handle_t s_eth_glue = NULL;
+static esp_netif_t *s_rndis_netif = NULL;
 static bool s_gnss_powered = false;
 static modem_ppp_ip_cb_t s_ip_cb = NULL;
 
@@ -145,14 +139,10 @@ static void usb_enum_event_cb(usbh_cdc_device_event_t event, usbh_cdc_device_eve
             info.dev_protocol = dd->bDeviceProtocol;
             info.num_configs = dd->bNumConfigurations;
 
-            for (size_t i = 0; s_usb_modem_id_list[i].match_id.match_flags != 0; i++) {
-                if (s_usb_modem_id_list[i].match_id.idVendor == dd->idVendor &&
-                    s_usb_modem_id_list[i].match_id.idProduct == dd->idProduct) {
-                    info.matched_modem = true;
-                    info.matched_ppp_itf = s_usb_modem_id_list[i].modem_itf_num;
-                    if (s_usb_modem_id_list[i].name) {
-                        strlcpy(info.matched_name, s_usb_modem_id_list[i].name, sizeof(info.matched_name));
-                    }
+            for (size_t i = 0; s_known_usb_id_list[i].name != NULL; i++) {
+                if (s_known_usb_id_list[i].vid == dd->idVendor &&
+                    s_known_usb_id_list[i].pid == dd->idProduct) {
+                    strlcpy(info.matched_name, s_known_usb_id_list[i].name, sizeof(info.matched_name));
                     break;
                 }
             }
@@ -170,7 +160,22 @@ static void usb_enum_event_cb(usbh_cdc_device_event_t event, usbh_cdc_device_eve
                 if (bLength < 2 || offset + bLength > total_len) {
                     break;
                 }
-                if (bDescType == USB_B_DESCRIPTOR_TYPE_INTERFACE && bLength >= sizeof(usb_intf_desc_t)) {
+                if (bDescType == USB_B_DESCRIPTOR_TYPE_INTERFACE_ASSOCIATION && bLength >= sizeof(usb_iad_desc_t)) {
+                    const usb_iad_desc_t *iad = (const usb_iad_desc_t *)(buf + offset);
+                    if (iad->bInterfaceCount == 2 &&
+                        (((iad->bFunctionClass == USB_CLASS_WIRELESS_CONTROLLER) &&
+                          (iad->bFunctionSubClass == RNDIS_WL_SUBCLASS_RF) &&
+                          (iad->bFunctionProtocol == RNDIS_WL_PROTO_RNDIS)) ||
+                         ((iad->bFunctionClass == USB_CLASS_MISC) &&
+                          (iad->bFunctionSubClass == RNDIS_IAD_SUBCLASS_COMMON) &&
+                          (iad->bFunctionProtocol == RNDIS_IAD_PROTO_RNDIS)))) {
+                        info.matched_modem = true;
+                        info.matched_ppp_itf = iad->bFirstInterface;
+                        if (info.matched_name[0] == '\0') {
+                            strlcpy(info.matched_name, "Generic USB RNDIS Device", sizeof(info.matched_name));
+                        }
+                    }
+                } else if (bDescType == USB_B_DESCRIPTOR_TYPE_INTERFACE && bLength >= sizeof(usb_intf_desc_t)) {
                     const usb_intf_desc_t *id = (const usb_intf_desc_t *)(buf + offset);
                     if (info.num_interfaces < MODEM_MAX_USB_INTERFACES) {
                         cur_intf = info.num_interfaces++;
@@ -196,6 +201,11 @@ static void usb_enum_event_cb(usbh_cdc_device_event_t event, usbh_cdc_device_eve
                 }
                 offset += bLength;
             }
+        }
+
+        if (!info.matched_modem) {
+            ESP_LOGW(TAG, "USB device 0x%04X:0x%04X has no RNDIS IAD interface — ensure modem USB mode is set to RNDIS",
+                     info.vid, info.pid);
         }
 
         xSemaphoreTake(s_state_mutex, portMAX_DELAY);
@@ -565,9 +575,10 @@ esp_err_t modem_manager_send_at(const char *cmd, char *resp_buf, size_t resp_buf
     uart_write_bytes(CONFIG_MODEM_UART_NUM, cmd, strlen(cmd));
     uart_write_bytes(CONFIG_MODEM_UART_NUM, "\r\n", 2);
 
-    char local_buf[1024];
-    char *dst = (resp_buf && resp_buf_len > 1) ? resp_buf : local_buf;
-    size_t dst_cap = (resp_buf && resp_buf_len > 1) ? resp_buf_len : sizeof(local_buf);
+    /* Static discard buffer protected by s_uart_mutex (avoids 1 KB stack allocation per caller) */
+    static char s_discard_buf[1024];
+    char *dst = (resp_buf && resp_buf_len > 1) ? resp_buf : s_discard_buf;
+    size_t dst_cap = (resp_buf && resp_buf_len > 1) ? resp_buf_len : sizeof(s_discard_buf);
     size_t total = 0;
     dst[0] = '\0';
 
@@ -735,9 +746,6 @@ static void poll_cellular_telemetry(void)
         if (p) {
             int n = 0, stat = 0;
             if (sscanf(p + 7, " %d,%d", &n, &stat) == 2) {
-                if (stat == 5) {
-                    ESP_LOGW(TAG, "EPS registration is ROAMING (+CEREG: %d,5) — note iot_usbh_modem expects stat=1", n);
-                }
                 xSemaphoreTake(s_state_mutex, portMAX_DELAY);
                 s_status.cereg_stat = stat;
                 xSemaphoreGive(s_state_mutex);
@@ -1147,10 +1155,84 @@ static void apply_custom_pdp_reattach(const modem_settings_t *cfg)
 
 static bool s_pdp_reattach_requested = false;
 
+/**
+ * Verify and (if needed) configure the modem's USB network mode for RNDIS over UART1.
+ *
+ * Based on SIMCom A76XX/SIM7670X AT Command Manual (Section 35 - AT Commands for USB):
+ *   1. AT$MYCONFIG? -> $MYCONFIG: "usbnetmode",<netmode>,<netport>
+ *      netmode: 0 = RNDIS, 1 = ECM, 2 = AUTO.
+ *      Writing AT$MYCONFIG="USBNETMODE",0 is AUTO_SAVE and resets the modem, so we ONLY
+ *      write it when the queried netmode is != 0 (avoids a reboot loop).
+ *   2. AT+DIALMODE? -> +DIALMODE:<mode>
+ *      mode: 0 = Enable USBNET network, 1 = Disable USBNET network (factory default is 1).
+ *      Writing AT+DIALMODE=0 is AUTO_SAVE and takes effect immediately without reboot.
+ *
+ * Commands that return ERROR/timeout (e.g. on firmware variants that do not implement
+ * them) are silently skipped so normal operation is unaffected.
+ *
+ * @return true if AT$MYCONFIG="USBNETMODE",0 was issued (modem is rebooting and UART1
+ *         must re-sync), false otherwise.
+ */
+static bool ensure_usb_rndis_mode(void)
+{
+    char resp[160];
+
+    /* 1. Check USBNET protocol mode (RNDIS=0 vs ECM=1 / AUTO=2) */
+    if (modem_manager_send_at("AT$MYCONFIG?", resp, sizeof(resp), 2000, NULL) == ESP_OK) {
+        const char *p = strstr(resp, "$MYCONFIG:");
+        if (p) {
+            const char *comma = strchr(p, ',');
+            int netmode = -1;
+            if (comma && sscanf(comma + 1, " %d", &netmode) == 1) {
+                if (netmode == 0) {
+                    ESP_LOGI(TAG, "USBNET mode already RNDIS ($MYCONFIG netmode=0)");
+                } else {
+                    ESP_LOGW(TAG, "Modem USBNET mode is %d (expected RNDIS=0) — setting AT$MYCONFIG=\"USBNETMODE\",0 (modem will reset)",
+                             netmode);
+                    esp_err_t err = modem_manager_send_at("AT$MYCONFIG=\"USBNETMODE\",0", resp, sizeof(resp), 3000, NULL);
+                    if (err == ESP_OK || err == ESP_ERR_TIMEOUT) {
+                        ESP_LOGI(TAG, "AT$MYCONFIG=\"USBNETMODE\",0 sent (err=%s); waiting for modem reboot",
+                                 esp_err_to_name(err));
+                        return true;
+                    }
+                    ESP_LOGW(TAG, "AT$MYCONFIG=\"USBNETMODE\",0 rejected (err=%s)", esp_err_to_name(err));
+                }
+            }
+        }
+    } else {
+        ESP_LOGD(TAG, "AT$MYCONFIG? not supported or timed out; skipping USBNETMODE check");
+    }
+
+    /* 2. Check USBNET dial mode (0 = Enable USBNET network, 1 = Disable [default]) */
+    if (modem_manager_send_at("AT+DIALMODE?", resp, sizeof(resp), 2000, NULL) == ESP_OK) {
+        const char *p = strstr(resp, "+DIALMODE:");
+        if (p) {
+            int mode = -1;
+            if (sscanf(p + 10, " %d", &mode) == 1) {
+                if (mode == 0) {
+                    ESP_LOGI(TAG, "USBNET network already enabled (+DIALMODE=0)");
+                } else {
+                    ESP_LOGW(TAG, "USBNET network disabled (+DIALMODE=%d) — enabling via AT+DIALMODE=0", mode);
+                    if (modem_manager_send_at("AT+DIALMODE=0", resp, sizeof(resp), 3000, NULL) == ESP_OK) {
+                        ESP_LOGI(TAG, "USBNET network enabled (AT+DIALMODE=0 OK, auto-saved)");
+                    } else {
+                        ESP_LOGW(TAG, "AT+DIALMODE=0 failed");
+                    }
+                }
+            }
+        }
+    } else {
+        ESP_LOGD(TAG, "AT+DIALMODE? not supported or timed out; skipping DIALMODE check");
+    }
+
+    return false;
+}
+
 static void modem_telemetry_task(void *arg)
 {
     char resp[128];
     bool static_info_loaded = false;
+    bool usb_rndis_checked = false;
     bool boot_pdp_checked = false;
     bool startup_diag_logged = false;
     int64_t last_cell_poll_us = 0;
@@ -1173,6 +1255,7 @@ static void modem_telemetry_task(void *arg)
                 xSemaphoreGive(s_state_mutex);
                 ESP_LOGI(TAG, "Dedicated UART1 AT channel synced and ready");
                 static_info_loaded = false;
+                usb_rndis_checked = false;
                 boot_pdp_checked = false;
                 startup_diag_logged = false;
             } else {
@@ -1184,6 +1267,19 @@ static void modem_telemetry_task(void *arg)
         if (!static_info_loaded) {
             query_modem_static_info();
             static_info_loaded = true;
+        }
+
+        if (!usb_rndis_checked) {
+            usb_rndis_checked = true;
+            if (ensure_usb_rndis_mode()) {
+                /* Modem is resetting to apply USBNETMODE=0; wait for UART1 re-sync */
+                xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+                s_status.uart_ready = false;
+                xSemaphoreGive(s_state_mutex);
+                s_gnss_powered = false;
+                vTaskDelay(pdMS_TO_TICKS(3000));
+                continue;
+            }
         }
 
         /* Manage GNSS power state & optional custom PDP/APN LTE re-attach */
@@ -1261,14 +1357,18 @@ static void modem_telemetry_task(void *arg)
 }
 
 /* --------------------------------------------------------------------------
- * USB PPP Event Handling & Persistent Reconnection Watchdog
+ * USB RNDIS Event Handling & Persistent Reconnection Watchdog
  * -------------------------------------------------------------------------- */
-static void ppp_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
+static void rndis_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
     if (event_base == IOT_ETH_EVENT) {
+        iot_eth_handle_t eth_hdl = event_data ? *(iot_eth_handle_t *)event_data : NULL;
+        if (s_eth_handle && eth_hdl && eth_hdl != s_eth_handle) {
+            return;
+        }
         switch (event_id) {
         case IOT_ETH_EVENT_START:
-            ESP_LOGI(TAG, "USB PPP link started");
+            ESP_LOGI(TAG, "USB RNDIS Ethernet driver started");
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
             if (s_status.ppp_state != MODEM_PPP_STATE_CONNECTED) {
                 s_status.ppp_state = MODEM_PPP_STATE_CONNECTING;
@@ -1277,28 +1377,37 @@ static void ppp_event_handler(void *arg, esp_event_base_t event_base, int32_t ev
             xSemaphoreGive(s_state_mutex);
             break;
         case IOT_ETH_EVENT_CONNECTED:
-            ESP_LOGI(TAG, "USB PPP link connected");
+            ESP_LOGI(TAG, "USB RNDIS link UP — requesting DHCP lease");
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
             s_status.usb_connected = true;
+            if (s_status.ppp_state != MODEM_PPP_STATE_CONNECTED) {
+                s_status.ppp_state = MODEM_PPP_STATE_CONNECTING;
+            }
+            sync_status_led_locked();
             xSemaphoreGive(s_state_mutex);
             break;
         case IOT_ETH_EVENT_DISCONNECTED:
-            ESP_LOGW(TAG, "USB PPP link disconnected");
+            ESP_LOGW(TAG, "USB RNDIS link disconnected");
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
             s_status.usb_connected = false;
             s_status.ppp_state = MODEM_PPP_STATE_DISCONNECTED;
             s_ppp_connected_since_us = 0;
-            strlcpy(s_status.last_disconnect_reason, "USB DTE link disconnected", sizeof(s_status.last_disconnect_reason));
+            s_status.ip[0] = '\0';
+            strlcpy(s_status.last_disconnect_reason, "USB RNDIS link disconnected", sizeof(s_status.last_disconnect_reason));
             sync_status_led_locked();
             xSemaphoreGive(s_state_mutex);
             xEventGroupClearBits(s_watchdog_evg, WATCHDOG_GOT_IP_BIT);
             xEventGroupSetBits(s_watchdog_evg, WATCHDOG_USB_DISC_BIT);
+            if (s_ip_cb) {
+                s_ip_cb(false, NULL, NULL);
+            }
             break;
         case IOT_ETH_EVENT_STOP:
-            ESP_LOGI(TAG, "USB PPP link stopped");
+            ESP_LOGI(TAG, "USB RNDIS Ethernet driver stopped");
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
             s_status.ppp_state = MODEM_PPP_STATE_DISCONNECTED;
             s_ppp_connected_since_us = 0;
+            sync_status_led_locked();
             xSemaphoreGive(s_state_mutex);
             xEventGroupClearBits(s_watchdog_evg, WATCHDOG_GOT_IP_BIT);
             break;
@@ -1306,9 +1415,12 @@ static void ppp_event_handler(void *arg, esp_event_base_t event_base, int32_t ev
             break;
         }
     } else if (event_base == IP_EVENT) {
-        if (event_id == IP_EVENT_PPP_GOT_IP) {
+        if (event_id == IP_EVENT_ETH_GOT_IP) {
             ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
-            esp_netif_t *netif = event->esp_netif;
+            esp_netif_t *netif = event ? event->esp_netif : NULL;
+            if (!netif || (s_rndis_netif && netif != s_rndis_netif)) {
+                return;
+            }
             esp_netif_dns_info_t dns1 = {0}, dns2 = {0};
             esp_netif_get_dns_info(netif, ESP_NETIF_DNS_MAIN, &dns1);
             esp_netif_get_dns_info(netif, ESP_NETIF_DNS_BACKUP, &dns2);
@@ -1327,20 +1439,21 @@ static void ppp_event_handler(void *arg, esp_event_base_t event_base, int32_t ev
             sync_status_led_locked();
             xSemaphoreGive(s_state_mutex);
 
-            ESP_LOGI(TAG, "4G PPP Connected! IP=%s GW=%s DNS1=%s", s_status.ip, s_status.gateway, s_status.dns1);
+            ESP_LOGI(TAG, "4G RNDIS Connected! IP=%s MASK=%s GW=%s DNS1=%s",
+                     s_status.ip, s_status.netmask, s_status.gateway, s_status.dns1);
             xEventGroupSetBits(s_watchdog_evg, WATCHDOG_GOT_IP_BIT);
-            xEventGroupClearBits(s_watchdog_evg, WATCHDOG_LOST_IP_BIT | WATCHDOG_PPP_ERR_BIT);
+            xEventGroupClearBits(s_watchdog_evg, WATCHDOG_LOST_IP_BIT | WATCHDOG_USB_DISC_BIT);
 
             if (s_ip_cb) {
                 s_ip_cb(true, &event->ip_info, &dns1);
             }
-        } else if (event_id == IP_EVENT_PPP_LOST_IP) {
-            ESP_LOGW(TAG, "4G PPP Lost IP");
+        } else if (event_id == IP_EVENT_ETH_LOST_IP) {
+            ESP_LOGW(TAG, "4G RNDIS Lost IP");
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
             s_status.ppp_state = MODEM_PPP_STATE_DISCONNECTED;
             s_ppp_connected_since_us = 0;
             s_status.ip[0] = '\0';
-            strlcpy(s_status.last_disconnect_reason, "PPP IP address lost", sizeof(s_status.last_disconnect_reason));
+            strlcpy(s_status.last_disconnect_reason, "RNDIS DHCP IP address lost", sizeof(s_status.last_disconnect_reason));
             sync_status_led_locked();
             xSemaphoreGive(s_state_mutex);
 
@@ -1351,87 +1464,105 @@ static void ppp_event_handler(void *arg, esp_event_base_t event_base, int32_t ev
                 s_ip_cb(false, NULL, NULL);
             }
         }
-    } else if (event_base == NETIF_PPP_STATUS) {
-        if (event_id == NETIF_PPP_ERRORCONNECT ||
-            event_id == NETIF_PPP_ERRORPEERDEAD ||
-            event_id == NETIF_PPP_ERRORPROTOCOL ||
-            event_id == NETIF_PPP_ERRORAUTHFAIL ||
-            event_id == NETIF_PPP_ERRORDEVICE ||
-            event_id == NETIF_PPP_PHASE_DEAD) {
-            ESP_LOGW(TAG, "NETIF_PPP_STATUS error/dead event: %" PRId32, event_id);
-            xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-            snprintf(s_status.last_disconnect_reason, sizeof(s_status.last_disconnect_reason),
-                     "PPP status error (%" PRId32 ")", event_id);
-            if (s_status.ppp_state == MODEM_PPP_STATE_CONNECTED) {
-                s_status.ppp_state = MODEM_PPP_STATE_DISCONNECTED;
-                s_ppp_connected_since_us = 0;
-            }
-            xSemaphoreGive(s_state_mutex);
-            xEventGroupClearBits(s_watchdog_evg, WATCHDOG_GOT_IP_BIT);
-            xEventGroupSetBits(s_watchdog_evg, WATCHDOG_PPP_ERR_BIT);
-        }
     }
 }
 
-static esp_err_t ppp_install_modem(void)
+static esp_err_t rndis_install_driver(void)
 {
-    modem_settings_t cfg;
-    modem_manager_get_settings(&cfg);
+    if (s_eth_handle != NULL) {
+        return ESP_OK;
+    }
 
-    usbh_modem_config_t modem_cfg = {
-        .modem_id_list = s_usb_modem_id_list,
-        .at_tx_buffer_size = 256,
-        .at_rx_buffer_size = 512,
-        .pdp = {
-            .enable = cfg.pdp_enable && (cfg.apn[0] != '\0'),
-            .cid = 1,
-            .type = "IP",
-            .apn = cfg.apn,
-        },
+    iot_usbh_rndis_config_t rndis_cfg = {
+        .match_id_list = s_rndis_match_id_list,
     };
+
+    esp_err_t err = iot_eth_new_usb_rndis(&rndis_cfg, &s_rndis_drv);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "iot_eth_new_usb_rndis failed: %s", esp_err_to_name(err));
+        goto fail;
+    }
+
+    iot_eth_config_t eth_cfg = {
+        .driver = s_rndis_drv,
+        .stack_input = NULL,
+    };
+    err = iot_eth_install(&eth_cfg, &s_eth_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "iot_eth_install failed: %s", esp_err_to_name(err));
+        goto fail;
+    }
+
+    esp_netif_config_t netif_cfg = ESP_NETIF_DEFAULT_ETH();
+    s_rndis_netif = esp_netif_new(&netif_cfg);
+    if (!s_rndis_netif) {
+        ESP_LOGE(TAG, "esp_netif_new(ESP_NETIF_DEFAULT_ETH) failed");
+        err = ESP_ERR_NO_MEM;
+        goto fail;
+    }
+
+    s_eth_glue = iot_eth_new_netif_glue(s_eth_handle);
+    if (!s_eth_glue) {
+        ESP_LOGE(TAG, "iot_eth_new_netif_glue failed");
+        err = ESP_ERR_NO_MEM;
+        goto fail;
+    }
+
+    err = esp_netif_attach(s_rndis_netif, s_eth_glue);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_netif_attach failed: %s", esp_err_to_name(err));
+        goto fail;
+    }
 
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_status.ppp_state = MODEM_PPP_STATE_CONNECTING;
     sync_status_led_locked();
     xSemaphoreGive(s_state_mutex);
 
-    esp_err_t err = usbh_modem_install(&modem_cfg);
+    err = iot_eth_start(s_eth_handle);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "usbh_modem_install failed: %s", esp_err_to_name(err));
-        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-        s_status.ppp_state = MODEM_PPP_STATE_ERROR;
-        sync_status_led_locked();
-        xSemaphoreGive(s_state_mutex);
-        return err;
+        ESP_LOGE(TAG, "iot_eth_start failed: %s", esp_err_to_name(err));
+        goto fail;
     }
 
-    s_modem_installed = true;
-    /* Configure PPP PAP/CHAP authentication if custom credentials are set */
-    esp_netif_t *ppp_nf = usbh_modem_get_netif();
-    if (ppp_nf && cfg.pdp_enable && cfg.apn_auth > 0 && cfg.apn_user[0]) {
-        esp_netif_auth_type_t auth = (cfg.apn_auth == 2) ? NETIF_PPP_AUTHTYPE_CHAP : NETIF_PPP_AUTHTYPE_PAP;
-        esp_netif_ppp_set_auth(ppp_nf, auth, cfg.apn_user, cfg.apn_pass);
-        ESP_LOGI(TAG, "PPP auth configured (%s, user=\"%s\")",
-                 cfg.apn_auth == 2 ? "CHAP" : "PAP", cfg.apn_user);
-    }
-    /* Keep PPP permanently connected automatically! */
-    usbh_modem_ppp_auto_connect(true);
-    ESP_LOGI(TAG, "USB Host Modem installed (PPP auto-connect ON, PDP=%s APN=%s auth=%u)",
-             modem_cfg.pdp.enable ? "custom" : "default", cfg.apn, (unsigned)cfg.apn_auth);
+    ESP_LOGI(TAG, "USB Host RNDIS driver installed and started (auto-detect IAD + DHCP client)");
     return ESP_OK;
+
+fail:
+    if (s_eth_glue) {
+        iot_eth_del_netif_glue(s_eth_glue);
+        s_eth_glue = NULL;
+    }
+    if (s_eth_handle) {
+        iot_eth_uninstall(s_eth_handle);
+        s_eth_handle = NULL;
+        s_rndis_drv = NULL;
+    } else if (s_rndis_drv) {
+        s_rndis_drv->deinit(s_rndis_drv);
+        s_rndis_drv = NULL;
+    }
+    if (s_rndis_netif) {
+        esp_netif_destroy(s_rndis_netif);
+        s_rndis_netif = NULL;
+    }
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    s_status.ppp_state = MODEM_PPP_STATE_ERROR;
+    sync_status_led_locked();
+    xSemaphoreGive(s_state_mutex);
+    return err;
 }
 
-static void ppp_watchdog_task(void *arg)
+static void rndis_watchdog_task(void *arg)
 {
     uint32_t consecutive_failures = 0;
     int64_t connect_attempt_start_us = esp_timer_get_time();
 
-    ESP_LOGI(TAG, "PPP persistent connection watchdog started");
+    ESP_LOGI(TAG, "RNDIS persistent connection watchdog started");
 
     while (1) {
         EventBits_t bits = xEventGroupWaitBits(
             s_watchdog_evg,
-            WATCHDOG_RECONNECT_BIT | WATCHDOG_LOST_IP_BIT | WATCHDOG_PPP_ERR_BIT | WATCHDOG_USB_DISC_BIT,
+            WATCHDOG_RECONNECT_BIT | WATCHDOG_LOST_IP_BIT | WATCHDOG_USB_DISC_BIT,
             pdTRUE,
             pdFALSE,
             pdMS_TO_TICKS(5000)
@@ -1447,7 +1578,7 @@ static void ppp_watchdog_task(void *arg)
         }
 
         bool manual_reconnect = (bits & WATCHDOG_RECONNECT_BIT) != 0;
-        bool unexpected_drop = (bits & (WATCHDOG_LOST_IP_BIT | WATCHDOG_PPP_ERR_BIT | WATCHDOG_USB_DISC_BIT)) != 0;
+        bool unexpected_drop = (bits & (WATCHDOG_LOST_IP_BIT | WATCHDOG_USB_DISC_BIT)) != 0;
         bool connect_timeout = (!connected && (esp_timer_get_time() - connect_attempt_start_us > 75000000LL));
 
         if (!manual_reconnect && !cfg.auto_reconnect) {
@@ -1456,9 +1587,9 @@ static void ppp_watchdog_task(void *arg)
 
         if (manual_reconnect || unexpected_drop || connect_timeout) {
             if (connect_timeout && !unexpected_drop && !manual_reconnect) {
-                ESP_LOGW(TAG, "PPP connection attempt timed out (75s), scheduling recovery...");
+                ESP_LOGW(TAG, "RNDIS connection attempt timed out (75s), scheduling recovery...");
                 xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-                strlcpy(s_status.last_disconnect_reason, "PPP dial-up timeout", sizeof(s_status.last_disconnect_reason));
+                strlcpy(s_status.last_disconnect_reason, "RNDIS DHCP/link timeout", sizeof(s_status.last_disconnect_reason));
                 xSemaphoreGive(s_state_mutex);
             }
 
@@ -1466,52 +1597,56 @@ static void ppp_watchdog_task(void *arg)
             uint32_t backoff_sec = manual_reconnect ? 2 : (5U << (consecutive_failures > 3 ? 2 : (consecutive_failures - 1)));
             if (backoff_sec > 30) backoff_sec = 30;
 
+            bool usb_up = false;
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+            usb_up = s_status.usb_connected;
             s_status.ppp_state = MODEM_PPP_STATE_RECONNECTING;
             s_status.reconnect_count++;
             s_ppp_connected_since_us = 0;
             sync_status_led_locked();
             xSemaphoreGive(s_state_mutex);
 
-            ESP_LOGW(TAG, "PPP recovery #%u (consecutive=%u): waiting %us before re-establishing...",
-                     (unsigned)s_status.reconnect_count, (unsigned)consecutive_failures, (unsigned)backoff_sec);
+            ESP_LOGW(TAG, "RNDIS recovery #%u (consecutive=%u, usb=%s): waiting %us...",
+                     (unsigned)s_status.reconnect_count, (unsigned)consecutive_failures,
+                     usb_up ? "UP" : "DOWN", (unsigned)backoff_sec);
             vTaskDelay(pdMS_TO_TICKS(backoff_sec * 1000));
 
-            /*
-             * IMPORTANT: usbh_cdc_register_dev_event_cb() only fires on NEW USB attachment
-             * events (not for already-enumerated devices). Also, if hardware DIP switch SW2
-             * (BAT_SET) is ON, GPIO33 LOW alone will not cut VVBAT power.
-             * Therefore, to guarantee a clean USB re-enumeration directly into esp-modem-dte:
-             *   1. Tear down and immediately reinstall usbh_modem FIRST so its callback is listening
-             *   2. Power-cycle GPIO33 (if BAT_SET is OFF) AND issue AT+CFUN=1,1 over UART1
-             *      if the modem is still powered (BAT_SET is ON) so USB always re-enumerates!
-             */
-            if (s_modem_installed) {
-                usbh_modem_uninstall();
-                s_modem_installed = false;
-                vTaskDelay(pdMS_TO_TICKS(500));
+            xEventGroupClearBits(s_watchdog_evg, WATCHDOG_LOST_IP_BIT | WATCHDOG_USB_DISC_BIT);
+
+            /* Ensure iot_eth + RNDIS driver is installed and listening */
+            if (!s_eth_handle) {
+                rndis_install_driver();
             }
 
-            xEventGroupClearBits(s_watchdog_evg, WATCHDOG_LOST_IP_BIT | WATCHDOG_PPP_ERR_BIT | WATCHDOG_USB_DISC_BIT);
-            ppp_install_modem();
+            /* Fast path: if USB RNDIS link is still UP on first retry, renew DHCP lease first */
+            if (usb_up && s_rndis_netif && consecutive_failures == 1) {
+                ESP_LOGI(TAG, "USB RNDIS link is UP — restarting DHCP client to acquire/renew IP");
+                esp_netif_dhcpc_stop(s_rndis_netif);
+                vTaskDelay(pdMS_TO_TICKS(300));
+                esp_netif_dhcpc_start(s_rndis_netif);
+            } else {
+                /*
+                 * Hard recovery: trigger clean USB re-enumeration while iot_usbh_rndis stays
+                 * installed and listening on usbh_cdc. If hardware DIP switch SW2 (BAT_SET) is ON,
+                 * GPIO33 LOW alone won't cut VVBAT, so fall back to AT+CFUN=1,1 over UART1.
+                 */
+                ESP_LOGW(TAG, "Power-cycling / resetting SIM7670G for clean USB RNDIS re-enumeration");
+                board_modem_power_set(false);
+                vTaskDelay(pdMS_TO_TICKS(1200));
 
-            /* Trigger clean USB re-enumeration while usbh_modem is already listening */
-            board_modem_power_set(false);
-            vTaskDelay(pdMS_TO_TICKS(1200));
+                char resp[64];
+                if (modem_manager_send_at("AT", resp, sizeof(resp), 800, NULL) == ESP_OK) {
+                    ESP_LOGI(TAG, "Modem still powered (SW2 BAT_SET ON) — sending AT+CFUN=1,1 for clean USB re-enum");
+                    modem_manager_send_at("AT+CFUN=1,1", resp, sizeof(resp), 3000, NULL);
+                }
+                board_modem_power_set(true);
 
-            char resp[64];
-            if (modem_manager_send_at("AT", resp, sizeof(resp), 800, NULL) == ESP_OK) {
-                /* Modem stayed powered (SW2 BAT_SET switch is ON) — reboot it via AT+CFUN=1,1 */
-                ESP_LOGI(TAG, "Modem still powered (SW2 BAT_SET ON) — sending AT+CFUN=1,1 for clean USB re-enum");
-                modem_manager_send_at("AT+CFUN=1,1", resp, sizeof(resp), 3000, NULL);
+                xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+                s_status.usb_connected = false;
+                s_status.uart_ready = false;
+                s_gnss_powered = false;
+                xSemaphoreGive(s_state_mutex);
             }
-            board_modem_power_set(true);
-
-            xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-            s_status.usb_connected = false;
-            s_status.uart_ready = false;
-            s_gnss_powered = false;
-            xSemaphoreGive(s_state_mutex);
 
             connect_attempt_start_us = esp_timer_get_time();
         }
@@ -1554,7 +1689,8 @@ static void read_lwip_stats_cb(void *ctx)
         }
 #endif
 #if MIB2_STATS
-        if (nf->name[0] == 'p' && nf->name[1] == 'p') {
+        if ((nf->name[0] == 'e' && nf->name[1] == 'n') ||
+            (nf->name[0] == 'p' && nf->name[1] == 'p')) {
             snap->available = true;
             snap->rx_bytes = nf->mib2_counters.ifinoctets;
             snap->tx_bytes = nf->mib2_counters.ifoutoctets;
@@ -1600,14 +1736,13 @@ esp_err_t modem_manager_init(void)
     board_modem_gpio_init(false);
     ESP_RETURN_ON_ERROR(modem_uart_init(), TAG, "Modem UART init failed");
 
-    /* Register PPP & IOT_ETH events */
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_PPP_GOT_IP, ppp_event_handler, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_PPP_LOST_IP, ppp_event_handler, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_register(IOT_ETH_EVENT, ESP_EVENT_ANY_ID, ppp_event_handler, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_register(NETIF_PPP_STATUS, ESP_EVENT_ANY_ID, ppp_event_handler, NULL));
+    /* Register RNDIS ETH & IP events */
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, rndis_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_LOST_IP, rndis_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IOT_ETH_EVENT, ESP_EVENT_ANY_ID, rndis_event_handler, NULL));
 
     /* Install USB Host CDC driver (native USB on GPIO19/20) pinned to Core 1 @ prio 16
-     * so USB PPP bulk transfers run in parallel with Wi-Fi SoftAP (Core 0) without starvation. */
+     * so USB RNDIS bulk transfers run in parallel with Wi-Fi SoftAP (Core 0) without starvation. */
     usbh_cdc_driver_config_t cdc_cfg = {
         .task_stack_size = 4096,
         .task_priority = 16,
@@ -1622,8 +1757,8 @@ esp_err_t modem_manager_init(void)
         ESP_LOGW(TAG, "Failed to register USB enumerator observer (%s)", esp_err_to_name(enum_err));
     }
 
-    /* Register usbh_modem USB CDC callback BEFORE powering on the SIM7670G */
-    ESP_RETURN_ON_ERROR(ppp_install_modem(), TAG, "Initial PPP install failed");
+    /* Register USB RNDIS driver & netif BEFORE powering on the SIM7670G */
+    ESP_RETURN_ON_ERROR(rndis_install_driver(), TAG, "Initial RNDIS install failed");
 
     /* Brief discharge delay so a previously powered modem re-enumerates cleanly on USB */
     vTaskDelay(pdMS_TO_TICKS(1000));
@@ -1631,7 +1766,7 @@ esp_err_t modem_manager_init(void)
 
     /* Start background tasks */
     xTaskCreate(modem_telemetry_task, "modem_telem", 4096, NULL, 4, NULL);
-    xTaskCreate(ppp_watchdog_task, "ppp_watchdog", 4096, NULL, 5, NULL);
+    xTaskCreate(rndis_watchdog_task, "rndis_watchdog", 4096, NULL, 5, NULL);
 
     return ESP_OK;
 }
@@ -1819,13 +1954,11 @@ size_t modem_manager_get_supported_usb_ids(modem_usb_supported_id_t *out_ids, si
         return 0;
     }
     size_t count = 0;
-    for (size_t i = 0; s_usb_modem_id_list[i].match_id.match_flags != 0 && count < max_ids; i++) {
-        out_ids[count].vid = s_usb_modem_id_list[i].match_id.idVendor;
-        out_ids[count].pid = s_usb_modem_id_list[i].match_id.idProduct;
-        out_ids[count].modem_itf_num = s_usb_modem_id_list[i].modem_itf_num;
-        strlcpy(out_ids[count].name,
-                s_usb_modem_id_list[i].name ? s_usb_modem_id_list[i].name : "",
-                sizeof(out_ids[count].name));
+    for (size_t i = 0; s_known_usb_id_list[i].name != NULL && count < max_ids; i++) {
+        out_ids[count].vid = s_known_usb_id_list[i].vid;
+        out_ids[count].pid = s_known_usb_id_list[i].pid;
+        out_ids[count].modem_itf_num = 0; /* Auto-detected via RNDIS IAD */
+        strlcpy(out_ids[count].name, s_known_usb_id_list[i].name, sizeof(out_ids[count].name));
         count++;
     }
     return count;
@@ -1833,8 +1966,7 @@ size_t modem_manager_get_supported_usb_ids(modem_usb_supported_id_t *out_ids, si
 
 esp_netif_t *modem_manager_get_ppp_netif(void)
 {
-    if (!s_modem_installed) return NULL;
-    return usbh_modem_get_netif();
+    return s_rndis_netif;
 }
 
 void modem_manager_register_ip_cb(modem_ppp_ip_cb_t cb)
@@ -2180,11 +2312,11 @@ esp_err_t modem_manager_sms_send(const char *recipient, const char *message, int
     uint8_t ctrl_z = 0x1A;
     uart_write_bytes(CONFIG_MODEM_UART_NUM, (const char *)&ctrl_z, 1);
 
-    /* Wait up to 40 seconds for +CMGS: <mr> + OK or ERROR/+CMS ERROR */
+    /* Wait up to 15 seconds for +CMGS: <mr> + OK or ERROR/+CMS ERROR */
     memset(rx, 0, sizeof(rx));
     total = 0;
     esp_err_t final_res = ESP_ERR_TIMEOUT;
-    deadline_us = esp_timer_get_time() + 40000000LL;
+    deadline_us = esp_timer_get_time() + 15000000LL;
     while (esp_timer_get_time() < deadline_us && total < sizeof(rx) - 1) {
         int r = uart_read_bytes(CONFIG_MODEM_UART_NUM, (uint8_t *)(rx + total), sizeof(rx) - 1 - total, pdMS_TO_TICKS(100));
         if (r > 0) {
