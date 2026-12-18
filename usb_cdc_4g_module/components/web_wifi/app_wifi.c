@@ -32,6 +32,7 @@ static const char *TAG = "app_wifi";
 static int s_retry_num = 0;
 static esp_netif_t *wifi_ap_netif = NULL;
 static esp_netif_t *wifi_sta_netif = NULL;
+static uint32_t s_last_dhcps_dns = 0;
 
 static void enable_softap_napt(void)
 {
@@ -87,12 +88,28 @@ void app_wifi_sync_upstream_dns(const esp_netif_dns_info_t *dns)
         apply_dns.ip.type = IPADDR_TYPE_V4;
     }
 
+    if (s_last_dhcps_dns == apply_dns.ip.u_addr.ip4.addr) {
+        enable_softap_napt();
+        return;
+    }
+
+    /* Do not bounce the SoftAP DHCP server while a client is connected (restarting dhcps
+     * mid-session wipes active leases and triggers Windows NLA to spawn "SSID 2" profiles). */
+    wifi_sta_list_t sta_list = {0};
+    if (s_last_dhcps_dns != 0 && esp_wifi_ap_get_sta_list(&sta_list) == ESP_OK && sta_list.num > 0) {
+        ESP_LOGI(TAG, "SoftAP has %d connected client(s) — keeping existing DHCP DNS to avoid lease disruption",
+                 sta_list.num);
+        enable_softap_napt();
+        return;
+    }
+
     dhcps_offer_t dhcps_dns_value = OFFER_DNS;
     esp_netif_dhcps_stop(wifi_ap_netif);
     esp_netif_dhcps_option(wifi_ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER,
                            &dhcps_dns_value, sizeof(dhcps_dns_value));
     esp_netif_set_dns_info(wifi_ap_netif, ESP_NETIF_DNS_MAIN, &apply_dns);
     esp_netif_dhcps_start(wifi_ap_netif);
+    s_last_dhcps_dns = apply_dns.ip.u_addr.ip4.addr;
 
     ESP_LOGI(TAG, "SoftAP DHCP DNS synced to " IPSTR, IP2STR(&apply_dns.ip.u_addr.ip4));
     enable_softap_napt();
@@ -126,6 +143,12 @@ static void wifi_init_softap(esp_netif_t *wifi_netif, const modem_wifi_config_t 
     if (strlen(config->ap_password) < 8) {
         wifi_config.ap.authmode = WIFI_AUTH_OPEN;
         wifi_config.ap.password[0] = '\0';
+    } else if (wifi_config.ap.authmode == WIFI_AUTH_WPA2_PSK) {
+        /* Pure WPA2-PSK (AES/CCMP) with PMF disabled avoids Windows 11 Intel Wi-Fi
+         * 802.11w/SA-Query "connected, no data" issues after an ESP32 sleep/reboot. */
+        wifi_config.ap.pairwise_cipher = WIFI_CIPHER_TYPE_CCMP;
+        wifi_config.ap.pmf_cfg.capable = false;
+        wifi_config.ap.pmf_cfg.required = false;
     }
 
     ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_AP, &wifi_config));

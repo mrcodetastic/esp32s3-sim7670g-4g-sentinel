@@ -54,6 +54,11 @@ static const char *TAG = "modem_mgr";
 #define WATCHDOG_GOT_IP_BIT     BIT1
 #define WATCHDOG_LOST_IP_BIT    BIT2
 #define WATCHDOG_USB_DISC_BIT   BIT4
+#define WATCHDOG_SOFT_RESET_BIT BIT5
+#define WATCHDOG_HARD_RESET_BIT BIT6
+
+/* SIM7670G takes ~8-15s to boot & enumerate USB RNDIS; suppress watchdog power-cycles during this window */
+#define MODEM_BOOT_GRACE_US     (25LL * 1000000LL)
 
 /* USB IAD descriptor constants for RNDIS auto-detection (matches iot_usbh_rndis_descriptor.c) */
 #define RNDIS_IAD_SUBCLASS_COMMON  0x04
@@ -101,6 +106,110 @@ static iot_eth_netif_glue_handle_t s_eth_glue = NULL;
 static esp_netif_t *s_rndis_netif = NULL;
 static bool s_gnss_powered = false;
 static modem_ppp_ip_cb_t s_ip_cb = NULL;
+static bool s_modem_power_on = false;
+static volatile bool s_reset_in_progress = false;
+static int64_t s_modem_boot_grace_until_us = 0;
+
+/* Per-frame RNDIS RX/TX statistics (populated via iot_eth driver/mediator wrapper) */
+static portMUX_TYPE s_rndis_stats_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint64_t s_rndis_rx_packets = 0;
+static uint64_t s_rndis_tx_packets = 0;
+static uint64_t s_rndis_rx_bytes = 0;
+static uint64_t s_rndis_tx_bytes = 0;
+
+typedef struct {
+    iot_eth_driver_t base;
+    iot_eth_driver_t *real_drv;
+    iot_eth_mediator_t proxy_mediator;
+    iot_eth_mediator_t *real_mediator;
+} rndis_stats_driver_t;
+
+static rndis_stats_driver_t s_rndis_stats_drv = {0};
+
+static esp_err_t rndis_stats_stack_input(iot_eth_mediator_t *mediator, uint8_t *data, size_t len)
+{
+    (void)mediator;
+    portENTER_CRITICAL(&s_rndis_stats_mux);
+    s_rndis_rx_packets++;
+    s_rndis_rx_bytes += len;
+    portEXIT_CRITICAL(&s_rndis_stats_mux);
+    return s_rndis_stats_drv.real_mediator->stack_input(s_rndis_stats_drv.real_mediator, data, len);
+}
+
+static esp_err_t rndis_stats_stack_input_info(iot_eth_mediator_t *mediator, uint8_t *data, size_t len, void *info)
+{
+    (void)mediator;
+    portENTER_CRITICAL(&s_rndis_stats_mux);
+    s_rndis_rx_packets++;
+    s_rndis_rx_bytes += len;
+    portEXIT_CRITICAL(&s_rndis_stats_mux);
+    return s_rndis_stats_drv.real_mediator->stack_input_info(s_rndis_stats_drv.real_mediator, data, len, info);
+}
+
+static esp_err_t rndis_stats_on_stage_changed(iot_eth_mediator_t *mediator, iot_eth_stage_t stage, void *arg)
+{
+    (void)mediator;
+    return s_rndis_stats_drv.real_mediator->on_stage_changed(s_rndis_stats_drv.real_mediator, stage, arg);
+}
+
+static esp_err_t rndis_stats_set_mediator(iot_eth_driver_t *driver, iot_eth_mediator_t *eth)
+{
+    (void)driver;
+    s_rndis_stats_drv.real_mediator = eth;
+    s_rndis_stats_drv.proxy_mediator.stack_input = rndis_stats_stack_input;
+    s_rndis_stats_drv.proxy_mediator.stack_input_info = rndis_stats_stack_input_info;
+    s_rndis_stats_drv.proxy_mediator.on_stage_changed = rndis_stats_on_stage_changed;
+    return s_rndis_stats_drv.real_drv->set_mediator(s_rndis_stats_drv.real_drv, &s_rndis_stats_drv.proxy_mediator);
+}
+
+static esp_err_t rndis_stats_init(iot_eth_driver_t *driver)
+{
+    (void)driver;
+    return s_rndis_stats_drv.real_drv->init(s_rndis_stats_drv.real_drv);
+}
+
+static esp_err_t rndis_stats_deinit(iot_eth_driver_t *driver)
+{
+    (void)driver;
+    esp_err_t ret = s_rndis_stats_drv.real_drv ? s_rndis_stats_drv.real_drv->deinit(s_rndis_stats_drv.real_drv) : ESP_OK;
+    s_rndis_stats_drv.real_drv = NULL;
+    return ret;
+}
+
+static esp_err_t rndis_stats_start(iot_eth_driver_t *driver)
+{
+    (void)driver;
+    return (s_rndis_stats_drv.real_drv && s_rndis_stats_drv.real_drv->start)
+               ? s_rndis_stats_drv.real_drv->start(s_rndis_stats_drv.real_drv) : ESP_OK;
+}
+
+static esp_err_t rndis_stats_stop(iot_eth_driver_t *driver)
+{
+    (void)driver;
+    return (s_rndis_stats_drv.real_drv && s_rndis_stats_drv.real_drv->stop)
+               ? s_rndis_stats_drv.real_drv->stop(s_rndis_stats_drv.real_drv) : ESP_OK;
+}
+
+static esp_err_t rndis_stats_transmit(iot_eth_driver_t *driver, uint8_t *data, size_t len)
+{
+    (void)driver;
+    esp_err_t ret = s_rndis_stats_drv.real_drv->transmit(s_rndis_stats_drv.real_drv, data, len);
+    if (ret == ESP_OK) {
+        portENTER_CRITICAL(&s_rndis_stats_mux);
+        s_rndis_tx_packets++;
+        s_rndis_tx_bytes += len;
+        portEXIT_CRITICAL(&s_rndis_stats_mux);
+    }
+    return ret;
+}
+
+static esp_err_t rndis_stats_get_addr(iot_eth_driver_t *driver, uint8_t *mac_address)
+{
+    (void)driver;
+    return (s_rndis_stats_drv.real_drv && s_rndis_stats_drv.real_drv->get_addr)
+               ? s_rndis_stats_drv.real_drv->get_addr(s_rndis_stats_drv.real_drv, mac_address)
+               : ESP_ERR_NOT_SUPPORTED;
+}
 
 /* GNSS Location Ring Buffer (placed in PSRAM when available) */
 static modem_location_t s_current_loc = {0};
@@ -444,8 +553,8 @@ static esp_err_t save_settings_to_nvs(const modem_settings_t *cfg)
 static void board_modem_power_set(bool on)
 {
 #if CONFIG_MODEM_POWER_GPIO >= 0
-    /* On Waveshare ESP32-S3-SIM7670G-4G, GPIO33 drives N-MOS M2A -> P-MOS M2B (HIGH = VVBAT ON, LOW = OFF) */
     gpio_set_level(CONFIG_MODEM_POWER_GPIO, on ? 1 : 0);
+    s_modem_power_on = on;
     ESP_LOGI(TAG, "Modem VVBAT power GPIO%d -> %s", CONFIG_MODEM_POWER_GPIO, on ? "ON (HIGH)" : "OFF (LOW)");
 #endif
 }
@@ -721,6 +830,20 @@ static void query_modem_static_info(void)
 static void poll_cellular_telemetry(void)
 {
     char resp[256];
+
+    /* 0. Functionality mode: AT+CFUN? -> +CFUN: <fun> (1=normal, 4=flight mode) */
+    if (modem_manager_send_at("AT+CFUN?", resp, sizeof(resp), 2000, NULL) == ESP_OK) {
+        const char *p = strstr(resp, "+CFUN:");
+        if (p) {
+            int fun = -1;
+            if (sscanf(p + 6, " %d", &fun) == 1) {
+                xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+                s_status.cfun_mode = fun;
+                s_status.flight_mode = (fun == 4);
+                xSemaphoreGive(s_state_mutex);
+            }
+        }
+    }
 
     /* 1. Signal quality: AT+CSQ -> +CSQ: <rssi>,<ber> */
     if (modem_manager_send_at("AT+CSQ", resp, sizeof(resp), 2000, NULL) == ESP_OK) {
@@ -1235,6 +1358,8 @@ static void modem_telemetry_task(void *arg)
     bool usb_rndis_checked = false;
     bool boot_pdp_checked = false;
     bool startup_diag_logged = false;
+    bool agps_requested = false;
+    int64_t gnss_powered_since_us = 0;
     int64_t last_cell_poll_us = 0;
     int64_t last_gps_poll_us = 0;
 
@@ -1258,6 +1383,8 @@ static void modem_telemetry_task(void *arg)
                 usb_rndis_checked = false;
                 boot_pdp_checked = false;
                 startup_diag_logged = false;
+                agps_requested = false;
+                gnss_powered_since_us = 0;
             } else {
                 vTaskDelay(pdMS_TO_TICKS(2000));
                 continue;
@@ -1312,16 +1439,64 @@ static void modem_telemetry_task(void *arg)
         if (cfg.gnss_enable && !s_gnss_powered) {
             if (modem_manager_send_at("AT+CGNSSPWR=1", resp, sizeof(resp), 5000, NULL) == ESP_OK) {
                 s_gnss_powered = true;
+                gnss_powered_since_us = esp_timer_get_time();
+                agps_requested = false;
                 ESP_LOGI(TAG, "GNSS powered ON via UART1");
             }
         } else if (!cfg.gnss_enable && s_gnss_powered) {
             if (modem_manager_send_at("AT+CGNSSPWR=0", resp, sizeof(resp), 3000, NULL) == ESP_OK) {
                 s_gnss_powered = false;
+                gnss_powered_since_us = 0;
+                agps_requested = false;
                 ESP_LOGI(TAG, "GNSS powered OFF via UART1");
             }
         }
 
         int64_t now_us = esp_timer_get_time();
+
+        /*
+         * One-shot Assisted GPS (AT+CAGPS) after GNSS power-on & 4G network attach.
+         *
+         * Why this is needed:
+         *  - Every boot / wake from parked sleep cuts modem VVBAT (GPIO33), which wipes
+         *    the SIM7670G's volatile GNSS ephemeris/almanac and forces a full cold start
+         *    (typically 35-120+ s outdoors, or no lock indoors/while moving).
+         *  - Issuing AT+CAGPS once LTE is attached downloads ephemeris & coarse time over
+         *    the cellular data link, cutting cold-start Time To First Fix down to ~5-15 s.
+         *  - We wait >= 2 s after AT+CGNSSPWR=1 so the GNSS engine finishes booting
+         *    (+CGNSSPWR: READY!) before requesting assistance, and skip it if a fix was
+         *    already acquired or if the modem is in Flight Mode (AT+CFUN=4).
+         *  - In Car Tracker mode, this pairs with automatic Flight Mode: 4G stays active
+         *    until GPS locks (allowing AT+CAGPS to run), then drops to AT+CFUN=4 to save power.
+         */
+        if (cfg.gnss_enable && s_gnss_powered && !agps_requested &&
+            gnss_powered_since_us > 0 && (now_us - gnss_powered_since_us) >= 2000000LL) {
+            bool need_agps = false;
+            xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+            if (!s_current_loc.valid && !s_status.flight_mode &&
+                (s_status.cgatt_state == 1 || s_status.pdp_active == 1 ||
+                 s_status.ppp_state == MODEM_PPP_STATE_CONNECTED)) {
+                need_agps = true;
+            } else if (s_current_loc.valid) {
+                agps_requested = true; /* Already have a valid fix; no assistance needed */
+            }
+            xSemaphoreGive(s_state_mutex);
+
+            if (need_agps) {
+                ESP_LOGI(TAG, "Triggering Assisted GPS (AT+CAGPS) over LTE to accelerate cold-start fix...");
+                esp_err_t agps_err = modem_manager_send_at("AT+CAGPS", resp, sizeof(resp), 5000, NULL);
+                if (agps_err == ESP_OK) {
+                    ESP_LOGI(TAG, "Assisted GPS (AT+CAGPS) accepted by modem");
+                    agps_requested = true;
+                } else if (agps_err == ESP_ERR_TIMEOUT) {
+                    ESP_LOGW(TAG, "AT+CAGPS timed out — will retry on next poll");
+                } else {
+                    ESP_LOGW(TAG, "AT+CAGPS returned error (%s) — continuing with standalone GNSS",
+                             esp_err_to_name(agps_err));
+                    agps_requested = true;
+                }
+            }
+        }
 
         /* Poll cellular telemetry every 10 seconds */
         if (now_us - last_cell_poll_us >= 10000000LL) {
@@ -1385,19 +1560,30 @@ static void rndis_event_handler(void *arg, esp_event_base_t event_base, int32_t 
             }
             sync_status_led_locked();
             xSemaphoreGive(s_state_mutex);
+            if (s_rndis_netif) {
+                esp_err_t derr = esp_netif_dhcpc_start(s_rndis_netif);
+                if (derr != ESP_OK && derr != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
+                    ESP_LOGW(TAG, "esp_netif_dhcpc_start on link UP returned %s", esp_err_to_name(derr));
+                }
+            }
             break;
         case IOT_ETH_EVENT_DISCONNECTED:
-            ESP_LOGW(TAG, "USB RNDIS link disconnected");
+            ESP_LOGW(TAG, "USB RNDIS link disconnected%s", s_reset_in_progress ? " (expected during reset)" : "");
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+            bool in_flight = s_status.flight_mode;
             s_status.usb_connected = false;
-            s_status.ppp_state = MODEM_PPP_STATE_DISCONNECTED;
+            s_status.ppp_state = s_reset_in_progress ? MODEM_PPP_STATE_RECONNECTING : MODEM_PPP_STATE_DISCONNECTED;
             s_ppp_connected_since_us = 0;
             s_status.ip[0] = '\0';
-            strlcpy(s_status.last_disconnect_reason, "USB RNDIS link disconnected", sizeof(s_status.last_disconnect_reason));
+            if (!s_reset_in_progress && !in_flight) {
+                strlcpy(s_status.last_disconnect_reason, "USB RNDIS link disconnected", sizeof(s_status.last_disconnect_reason));
+            }
             sync_status_led_locked();
             xSemaphoreGive(s_state_mutex);
             xEventGroupClearBits(s_watchdog_evg, WATCHDOG_GOT_IP_BIT);
-            xEventGroupSetBits(s_watchdog_evg, WATCHDOG_USB_DISC_BIT);
+            if (!s_reset_in_progress && !in_flight) {
+                xEventGroupSetBits(s_watchdog_evg, WATCHDOG_USB_DISC_BIT);
+            }
             if (s_ip_cb) {
                 s_ip_cb(false, NULL, NULL);
             }
@@ -1450,15 +1636,20 @@ static void rndis_event_handler(void *arg, esp_event_base_t event_base, int32_t 
         } else if (event_id == IP_EVENT_ETH_LOST_IP) {
             ESP_LOGW(TAG, "4G RNDIS Lost IP");
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+            bool in_flight = s_status.flight_mode;
             s_status.ppp_state = MODEM_PPP_STATE_DISCONNECTED;
             s_ppp_connected_since_us = 0;
             s_status.ip[0] = '\0';
-            strlcpy(s_status.last_disconnect_reason, "RNDIS DHCP IP address lost", sizeof(s_status.last_disconnect_reason));
+            if (!in_flight) {
+                strlcpy(s_status.last_disconnect_reason, "RNDIS DHCP IP address lost", sizeof(s_status.last_disconnect_reason));
+            }
             sync_status_led_locked();
             xSemaphoreGive(s_state_mutex);
 
             xEventGroupClearBits(s_watchdog_evg, WATCHDOG_GOT_IP_BIT);
-            xEventGroupSetBits(s_watchdog_evg, WATCHDOG_LOST_IP_BIT);
+            if (!s_reset_in_progress && !in_flight) {
+                xEventGroupSetBits(s_watchdog_evg, WATCHDOG_LOST_IP_BIT);
+            }
 
             if (s_ip_cb) {
                 s_ip_cb(false, NULL, NULL);
@@ -1483,8 +1674,20 @@ static esp_err_t rndis_install_driver(void)
         goto fail;
     }
 
+    /* Wrap the RNDIS driver to count exact RX/TX Ethernet frames and bytes */
+    memset(&s_rndis_stats_drv, 0, sizeof(s_rndis_stats_drv));
+    s_rndis_stats_drv.real_drv = s_rndis_drv;
+    s_rndis_stats_drv.base.name = s_rndis_drv->name ? s_rndis_drv->name : "usb_rndis";
+    s_rndis_stats_drv.base.set_mediator = rndis_stats_set_mediator;
+    s_rndis_stats_drv.base.init = rndis_stats_init;
+    s_rndis_stats_drv.base.deinit = rndis_stats_deinit;
+    s_rndis_stats_drv.base.start = rndis_stats_start;
+    s_rndis_stats_drv.base.stop = rndis_stats_stop;
+    s_rndis_stats_drv.base.transmit = rndis_stats_transmit;
+    s_rndis_stats_drv.base.get_addr = rndis_stats_get_addr;
+
     iot_eth_config_t eth_cfg = {
-        .driver = s_rndis_drv,
+        .driver = &s_rndis_stats_drv.base,
         .stack_input = NULL,
     };
     err = iot_eth_install(&eth_cfg, &s_eth_handle);
@@ -1552,21 +1755,113 @@ fail:
     return err;
 }
 
+/*
+ * Execute a clean SIM7670G reset (soft AT+CFUN=1,1 or hard GPIO33 power-cycle)
+ * from the watchdog task context so the HTTP server never blocks.
+ *
+ * Teardown & Boot Sequence Notes (Waveshare ESP32-S3-SIM7670G-4G schematic):
+ *  1. Suppress watchdog disconnect events (s_reset_in_progress) and stop DHCP
+ *     so in-flight USB disconnect callbacks don't trigger a recursive power-cycle.
+ *  2. On hard reset, try graceful AT+CPOF first so the SIM7670G detaches from LTE,
+ *     flushes internal flash/NV, and releases its USB D+ pull-up cleanly.
+ *  3. Cut GPIO33 LOW for 2s to fully discharge C62+C63 (200uF). Note: UART1 level
+ *     shifter U14 (TXB0104PWR) has OE tied to modem VDD_EXT (VCC_1V8), so it
+ *     automatically tri-states when VVBAT drops (no UART back-powering).
+ *  4. Re-enable VVBAT via board_modem_power_set(true); once
+ *     VVBAT rises, Q9 (MMBT3904) automatically asserts PWRKEY LOW to boot the modem.
+ *  5. Arm a 25s boot grace window (MODEM_BOOT_GRACE_US) so the watchdog does not
+ *     cut power while the SIM7670G is still booting and enumerating USB RNDIS (~8-15s).
+ */
+static void perform_modem_reset_sequence(bool hard_power_cycle)
+{
+    char resp[64];
+
+    s_reset_in_progress = true;
+
+    if (s_rndis_netif) {
+        esp_netif_dhcpc_stop(s_rndis_netif);
+    }
+
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    s_status.usb_connected = false;
+    s_status.uart_ready = false;
+    s_gnss_powered = false;
+    s_status.flight_mode = false;
+    s_status.cfun_mode = -1;
+    s_status.ppp_state = MODEM_PPP_STATE_RECONNECTING;
+    s_ppp_connected_since_us = 0;
+    s_status.ip[0] = '\0';
+    sync_status_led_locked();
+    xSemaphoreGive(s_state_mutex);
+
+    bool do_hard = hard_power_cycle;
+    if (!do_hard) {
+        ESP_LOGI(TAG, "Issuing graceful modem soft reset (AT+CFUN=1,1)...");
+        if (modem_manager_send_at("AT+CFUN=1,1", resp, sizeof(resp), 3000, NULL) != ESP_OK) {
+            ESP_LOGW(TAG, "AT+CFUN=1,1 failed (UART1 unresponsive) — escalating to GPIO33 hard power-cycle");
+            do_hard = true;
+        }
+    }
+
+    if (do_hard) {
+        /* Per Hardware Design Section 3.2.2 & Table 12: send AT+CPOF and wait >= 2s (Toff)
+         * before cutting VVBAT so NOR flash flushes cleanly. */
+        if (modem_manager_send_at("AT+CPOF", resp, sizeof(resp), 2000, NULL) == ESP_OK) {
+            ESP_LOGI(TAG, "AT+CPOF accepted — waiting 2500ms (Toff) for clean shutdown before cutting VVBAT");
+            vTaskDelay(pdMS_TO_TICKS(2500));
+        }
+
+        board_modem_power_set(false);
+        vTaskDelay(pdMS_TO_TICKS(2000)); /* Let 200uF (C62+C63) discharge cleanly */
+
+        /* If hardware DIP switch SW2 (BAT_SET) is ON, GPIO33 LOW won't cut VVBAT */
+        if (modem_manager_send_at("AT", resp, sizeof(resp), 800, NULL) == ESP_OK) {
+            ESP_LOGI(TAG, "Modem still powered (SW2 BAT_SET ON) — sending AT+CFUN=1,1 for clean USB re-enum");
+            modem_manager_send_at("AT+CFUN=1,1", resp, sizeof(resp), 3000, NULL);
+        }
+
+        board_modem_power_set(true);
+    }
+
+    /* Clear any disconnect/reset events generated during the reset and grant 25s boot grace */
+    xEventGroupClearBits(s_watchdog_evg, WATCHDOG_USB_DISC_BIT | WATCHDOG_LOST_IP_BIT | WATCHDOG_RECONNECT_BIT |
+                                         WATCHDOG_SOFT_RESET_BIT | WATCHDOG_HARD_RESET_BIT);
+    s_modem_boot_grace_until_us = esp_timer_get_time() + MODEM_BOOT_GRACE_US;
+    s_reset_in_progress = false;
+
+    ESP_LOGI(TAG, "Modem reset sequence complete — waiting up to 25s for USB RNDIS re-enumeration");
+}
+
 static void rndis_watchdog_task(void *arg)
 {
     uint32_t consecutive_failures = 0;
+    bool rndis_auto_gave_up = false;
     int64_t connect_attempt_start_us = esp_timer_get_time();
 
-    ESP_LOGI(TAG, "RNDIS persistent connection watchdog started");
+    ESP_LOGI(TAG, "RNDIS connection watchdog started (bounded single-retry; no endless reset loops)");
 
     while (1) {
         EventBits_t bits = xEventGroupWaitBits(
             s_watchdog_evg,
-            WATCHDOG_RECONNECT_BIT | WATCHDOG_LOST_IP_BIT | WATCHDOG_USB_DISC_BIT,
+            WATCHDOG_RECONNECT_BIT | WATCHDOG_LOST_IP_BIT | WATCHDOG_USB_DISC_BIT |
+            WATCHDOG_SOFT_RESET_BIT | WATCHDOG_HARD_RESET_BIT,
             pdTRUE,
             pdFALSE,
             pdMS_TO_TICKS(5000)
         );
+
+        /* Handle explicit manual soft/hard resets asynchronously (never blocks httpd) */
+        if (bits & (WATCHDOG_HARD_RESET_BIT | WATCHDOG_SOFT_RESET_BIT)) {
+            bool hard = (bits & WATCHDOG_HARD_RESET_BIT) != 0;
+            consecutive_failures = 0;
+            rndis_auto_gave_up = false;
+            if (!s_eth_handle) {
+                rndis_install_driver();
+            }
+            perform_modem_reset_sequence(hard);
+            connect_attempt_start_us = esp_timer_get_time();
+            continue;
+        }
 
         modem_settings_t cfg;
         modem_manager_get_settings(&cfg);
@@ -1574,12 +1869,41 @@ static void rndis_watchdog_task(void *arg)
         bool connected = (xEventGroupGetBits(s_watchdog_evg) & WATCHDOG_GOT_IP_BIT) != 0;
         if (connected && !(bits & WATCHDOG_RECONNECT_BIT)) {
             consecutive_failures = 0;
+            rndis_auto_gave_up = false;
             continue;
         }
 
         bool manual_reconnect = (bits & WATCHDOG_RECONNECT_BIT) != 0;
         bool unexpected_drop = (bits & (WATCHDOG_LOST_IP_BIT | WATCHDOG_USB_DISC_BIT)) != 0;
-        bool connect_timeout = (!connected && (esp_timer_get_time() - connect_attempt_start_us > 75000000LL));
+
+        if (manual_reconnect) {
+            consecutive_failures = 0;
+            rndis_auto_gave_up = false;
+        }
+
+        /* If automatic RNDIS recovery already gave up (e.g. USB interface unavailable), stop looping
+         * so we never interrupt UART1, GNSS, or LTE — only manual Reconnect/Reset will retry. */
+        if (rndis_auto_gave_up && !manual_reconnect) {
+            continue;
+        }
+
+        /* Suppress automatic RNDIS recovery while modem is intentionally in Flight Mode (AT+CFUN=4) */
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        bool in_flight_mode = s_status.flight_mode;
+        xSemaphoreGive(s_state_mutex);
+        if (in_flight_mode && !manual_reconnect) {
+            consecutive_failures = 0;
+            connect_attempt_start_us = esp_timer_get_time();
+            continue;
+        }
+
+        /* Respect post-reset boot grace window so SIM7670G can finish booting & USB enum */
+        int64_t now_us = esp_timer_get_time();
+        if (!manual_reconnect && now_us < s_modem_boot_grace_until_us) {
+            continue;
+        }
+
+        bool connect_timeout = (!connected && (now_us - connect_attempt_start_us > 45000000LL));
 
         if (!manual_reconnect && !cfg.auto_reconnect) {
             continue;
@@ -1587,65 +1911,69 @@ static void rndis_watchdog_task(void *arg)
 
         if (manual_reconnect || unexpected_drop || connect_timeout) {
             if (connect_timeout && !unexpected_drop && !manual_reconnect) {
-                ESP_LOGW(TAG, "RNDIS connection attempt timed out (75s), scheduling recovery...");
+                ESP_LOGW(TAG, "RNDIS connection attempt timed out (45s)");
                 xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-                strlcpy(s_status.last_disconnect_reason, "RNDIS DHCP/link timeout", sizeof(s_status.last_disconnect_reason));
+                strlcpy(s_status.last_disconnect_reason, "RNDIS USB/DHCP unavailable", sizeof(s_status.last_disconnect_reason));
                 xSemaphoreGive(s_state_mutex);
             }
 
             consecutive_failures++;
-            uint32_t backoff_sec = manual_reconnect ? 2 : (5U << (consecutive_failures > 3 ? 2 : (consecutive_failures - 1)));
-            if (backoff_sec > 30) backoff_sec = 30;
 
             bool usb_up = false;
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
             usb_up = s_status.usb_connected;
+            xSemaphoreGive(s_state_mutex);
+
+            /* Automatic recovery tries at most once (DHCP renew if USB is up, or one soft AT+CFUN=1,1
+             * if USB is down). Never automatically hard power-cycle GPIO33 or loop endlessly. */
+            if (!manual_reconnect && consecutive_failures >= 2) {
+                rndis_auto_gave_up = true;
+                xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+                s_status.ppp_state = MODEM_PPP_STATE_DISCONNECTED;
+                sync_status_led_locked();
+                xSemaphoreGive(s_state_mutex);
+                ESP_LOGW(TAG, "USB RNDIS unavailable after retry — stopping automatic recovery (UART1 AT/GNSS/HTTP remains active)");
+                continue;
+            }
+
+            uint32_t backoff_sec = manual_reconnect ? 2 : 5;
+            xSemaphoreTake(s_state_mutex, portMAX_DELAY);
             s_status.ppp_state = MODEM_PPP_STATE_RECONNECTING;
             s_status.reconnect_count++;
             s_ppp_connected_since_us = 0;
             sync_status_led_locked();
             xSemaphoreGive(s_state_mutex);
 
-            ESP_LOGW(TAG, "RNDIS recovery #%u (consecutive=%u, usb=%s): waiting %us...",
+            ESP_LOGW(TAG, "RNDIS recovery #%u (attempt=%u, usb=%s): waiting %us...",
                      (unsigned)s_status.reconnect_count, (unsigned)consecutive_failures,
                      usb_up ? "UP" : "DOWN", (unsigned)backoff_sec);
             vTaskDelay(pdMS_TO_TICKS(backoff_sec * 1000));
 
+            if (xEventGroupGetBits(s_watchdog_evg) & (WATCHDOG_GOT_IP_BIT | WATCHDOG_SOFT_RESET_BIT | WATCHDOG_HARD_RESET_BIT)) {
+                continue;
+            }
+
             xEventGroupClearBits(s_watchdog_evg, WATCHDOG_LOST_IP_BIT | WATCHDOG_USB_DISC_BIT);
 
-            /* Ensure iot_eth + RNDIS driver is installed and listening */
             if (!s_eth_handle) {
                 rndis_install_driver();
             }
 
-            /* Fast path: if USB RNDIS link is still UP on first retry, renew DHCP lease first */
-            if (usb_up && s_rndis_netif && consecutive_failures == 1) {
+            xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+            usb_up = s_status.usb_connected;
+            xSemaphoreGive(s_state_mutex);
+
+            if (usb_up && s_rndis_netif) {
                 ESP_LOGI(TAG, "USB RNDIS link is UP — restarting DHCP client to acquire/renew IP");
                 esp_netif_dhcpc_stop(s_rndis_netif);
                 vTaskDelay(pdMS_TO_TICKS(300));
                 esp_netif_dhcpc_start(s_rndis_netif);
             } else {
-                /*
-                 * Hard recovery: trigger clean USB re-enumeration while iot_usbh_rndis stays
-                 * installed and listening on usbh_cdc. If hardware DIP switch SW2 (BAT_SET) is ON,
-                 * GPIO33 LOW alone won't cut VVBAT, so fall back to AT+CFUN=1,1 over UART1.
-                 */
-                ESP_LOGW(TAG, "Power-cycling / resetting SIM7670G for clean USB RNDIS re-enumeration");
-                board_modem_power_set(false);
-                vTaskDelay(pdMS_TO_TICKS(1200));
-
-                char resp[64];
-                if (modem_manager_send_at("AT", resp, sizeof(resp), 800, NULL) == ESP_OK) {
-                    ESP_LOGI(TAG, "Modem still powered (SW2 BAT_SET ON) — sending AT+CFUN=1,1 for clean USB re-enum");
-                    modem_manager_send_at("AT+CFUN=1,1", resp, sizeof(resp), 3000, NULL);
-                }
-                board_modem_power_set(true);
-
-                xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-                s_status.usb_connected = false;
-                s_status.uart_ready = false;
-                s_gnss_powered = false;
-                xSemaphoreGive(s_state_mutex);
+                /* Single graceful AT+CFUN=1,1 soft reset (never escalates to GPIO33 cut automatically) */
+                ESP_LOGI(TAG, "USB RNDIS link is DOWN — trying one graceful AT+CFUN=1,1 soft reset");
+                char resp[64] = {0};
+                modem_manager_send_at("AT+CFUN=1,1", resp, sizeof(resp), 3000, NULL);
+                s_modem_boot_grace_until_us = esp_timer_get_time() + MODEM_BOOT_GRACE_US;
             }
 
             connect_attempt_start_us = esp_timer_get_time();
@@ -1726,14 +2054,13 @@ esp_err_t modem_manager_init(void)
     memset(&s_status, 0, sizeof(s_status));
     s_status.rssi = 99;
     s_status.ber = 99;
+    s_status.cfun_mode = -1;
+    s_status.flight_mode = false;
     strlcpy(s_status.operator_name, "Unknown", sizeof(s_status.operator_name));
     strlcpy(s_status.access_tech, "Unknown", sizeof(s_status.access_tech));
     strlcpy(s_status.sim_status, "Unknown", sizeof(s_status.sim_status));
 
     load_settings_from_nvs();
-    /* Keep modem OFF briefly while USB Host + usbh_modem register their callbacks,
-     * preventing the high-priority usbh_cdc task from firing NEW_DEV before usbh_modem is ready. */
-    board_modem_gpio_init(false);
     ESP_RETURN_ON_ERROR(modem_uart_init(), TAG, "Modem UART init failed");
 
     /* Register RNDIS ETH & IP events */
@@ -1757,12 +2084,10 @@ esp_err_t modem_manager_init(void)
         ESP_LOGW(TAG, "Failed to register USB enumerator observer (%s)", esp_err_to_name(enum_err));
     }
 
-    /* Register USB RNDIS driver & netif BEFORE powering on the SIM7670G */
+    /* Register USB RNDIS driver & netif BEFORE enabling modem power (never yank GPIO33 LOW on warm reboot) */
     ESP_RETURN_ON_ERROR(rndis_install_driver(), TAG, "Initial RNDIS install failed");
 
-    /* Brief discharge delay so a previously powered modem re-enumerates cleanly on USB */
-    vTaskDelay(pdMS_TO_TICKS(1000));
-    board_modem_power_set(true);
+    board_modem_gpio_init(true);
 
     /* Start background tasks */
     xTaskCreate(modem_telemetry_task, "modem_telem", 4096, NULL, 4, NULL);
@@ -1785,11 +2110,19 @@ void modem_manager_get_status(modem_status_t *out_status)
     } else {
         out_status->ppp_uptime_sec = 0;
     }
-    out_status->stats_available = snap.available;
-    out_status->rx_bytes = snap.rx_bytes;
-    out_status->tx_bytes = snap.tx_bytes;
-    out_status->rx_packets = snap.rx_packets;
-    out_status->tx_packets = snap.tx_packets;
+    uint64_t rndis_rx_pkts = 0, rndis_tx_pkts = 0, rndis_rx_bytes = 0, rndis_tx_bytes = 0;
+    portENTER_CRITICAL(&s_rndis_stats_mux);
+    rndis_rx_pkts = s_rndis_rx_packets;
+    rndis_tx_pkts = s_rndis_tx_packets;
+    rndis_rx_bytes = s_rndis_rx_bytes;
+    rndis_tx_bytes = s_rndis_tx_bytes;
+    portEXIT_CRITICAL(&s_rndis_stats_mux);
+
+    out_status->stats_available = true;
+    out_status->rx_bytes = rndis_rx_bytes;
+    out_status->tx_bytes = rndis_tx_bytes;
+    out_status->rx_packets = rndis_rx_pkts;
+    out_status->tx_packets = rndis_tx_pkts;
     strlcpy(out_status->default_netif, snap.default_netif, sizeof(out_status->default_netif));
     out_status->ap_napt_enabled = snap.ap_napt_enabled;
     out_status->ip_fw = snap.ip_fw;
@@ -1882,28 +2215,392 @@ esp_err_t modem_manager_request_ppp_reconnect(void)
 
 esp_err_t modem_manager_reset_modem(bool hard_power_cycle)
 {
-    char resp[64];
+    if (!s_watchdog_evg) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Ignore duplicate requests while a reset is executing, queued, or in the 25s boot grace window */
+    EventBits_t pending = xEventGroupGetBits(s_watchdog_evg);
+    int64_t now_us = esp_timer_get_time();
+    if (s_reset_in_progress ||
+        (pending & (WATCHDOG_SOFT_RESET_BIT | WATCHDOG_HARD_RESET_BIT)) != 0 ||
+        now_us < s_modem_boot_grace_until_us) {
+        ESP_LOGW(TAG, "Ignoring duplicate modem reset request (in_progress=%d, grace_rem=%llds)",
+                 s_reset_in_progress ? 1 : 0,
+                 (long long)(now_us < s_modem_boot_grace_until_us ? (s_modem_boot_grace_until_us - now_us) / 1000000LL : 0LL));
+        return ESP_ERR_INVALID_STATE;
+    }
+
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_status.uart_ready = false;
     s_gnss_powered = false;
+    s_status.ppp_state = MODEM_PPP_STATE_RECONNECTING;
     strlcpy(s_status.last_disconnect_reason, hard_power_cycle ? "Manual hardware reset" : "Manual AT+CFUN reset",
             sizeof(s_status.last_disconnect_reason));
+    sync_status_led_locked();
     xSemaphoreGive(s_state_mutex);
 
-    if (hard_power_cycle) {
-        board_modem_power_set(false);
-        vTaskDelay(pdMS_TO_TICKS(1500));
-        board_modem_power_set(true);
+    /* Dispatch asynchronously to watchdog task so HTTP server never blocks */
+    xEventGroupSetBits(s_watchdog_evg, hard_power_cycle ? WATCHDOG_HARD_RESET_BIT : WATCHDOG_SOFT_RESET_BIT);
+    return ESP_OK;
+}
+
+esp_err_t modem_manager_set_flight_mode(bool enable)
+{
+    char resp[128] = {0};
+    const char *cmd = enable ? "AT+CFUN=4" : "AT+CFUN=1";
+
+    ESP_LOGI(TAG, "Setting modem %s (%s)...", enable ? "Flight Mode (RF off, GNSS active)" : "Normal Operation", cmd);
+
+    if (enable) {
+        /* Mark flight_mode before sending AT+CFUN=4 so any immediate RNDIS disconnect
+         * is recognized by the event handler & watchdog as intentional. */
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        s_status.flight_mode = true;
+        xSemaphoreGive(s_state_mutex);
+    }
+
+    esp_err_t err = modem_manager_send_at(cmd, resp, sizeof(resp), 5000, NULL);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "%s failed (%s)", cmd, esp_err_to_name(err));
+        if (enable) {
+            xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+            s_status.flight_mode = (s_status.cfun_mode == 4);
+            xSemaphoreGive(s_state_mutex);
+        }
+        return err;
+    }
+
+    if (enable) {
+        if (s_rndis_netif) {
+            esp_netif_dhcpc_stop(s_rndis_netif);
+        }
+
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        s_status.flight_mode = true;
+        s_status.cfun_mode = 4;
+        s_status.ppp_state = MODEM_PPP_STATE_DISCONNECTED;
+        s_ppp_connected_since_us = 0;
+        s_status.ip[0] = '\0';
+        s_status.netmask[0] = '\0';
+        s_status.gateway[0] = '\0';
+        s_status.dns1[0] = '\0';
+        s_status.dns2[0] = '\0';
+        s_status.pdp_ip[0] = '\0';
+        s_status.pdp_active = 0;
+        s_status.cgatt_state = 0;
+        s_status.rssi = 99;
+        s_status.rssi_dbm = 0;
+        s_status.signal_pct = 0;
+        strlcpy(s_status.last_disconnect_reason, "Flight mode (AT+CFUN=4)", sizeof(s_status.last_disconnect_reason));
+        sync_status_led_locked();
+        xSemaphoreGive(s_state_mutex);
+
+        if (s_watchdog_evg) {
+            xEventGroupClearBits(s_watchdog_evg,
+                                 WATCHDOG_GOT_IP_BIT | WATCHDOG_LOST_IP_BIT |
+                                 WATCHDOG_USB_DISC_BIT | WATCHDOG_RECONNECT_BIT);
+        }
+        if (s_ip_cb) {
+            s_ip_cb(false, NULL, NULL);
+        }
     } else {
-        esp_err_t err = modem_manager_send_at("AT+CFUN=1,1", resp, sizeof(resp), 3000, NULL);
-        if (err != ESP_OK) {
-            board_modem_power_set(false);
-            vTaskDelay(pdMS_TO_TICKS(1500));
-            board_modem_power_set(true);
+        bool usb_up = false;
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        s_status.flight_mode = false;
+        s_status.cfun_mode = 1;
+        usb_up = s_status.usb_connected;
+        if (s_status.ppp_state != MODEM_PPP_STATE_CONNECTED) {
+            s_status.ppp_state = MODEM_PPP_STATE_CONNECTING;
+        }
+        strlcpy(s_status.last_disconnect_reason, "Exiting flight mode (AT+CFUN=1)", sizeof(s_status.last_disconnect_reason));
+        sync_status_led_locked();
+        xSemaphoreGive(s_state_mutex);
+
+        /* Give cellular radio time to re-attach before watchdog escalates */
+        s_modem_boot_grace_until_us = esp_timer_get_time() + (15LL * 1000000LL);
+
+        if (usb_up && s_rndis_netif) {
+            esp_err_t derr = esp_netif_dhcpc_start(s_rndis_netif);
+            if (derr != ESP_OK && derr != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
+                ESP_LOGW(TAG, "esp_netif_dhcpc_start after AT+CFUN=1 returned %s", esp_err_to_name(derr));
+            }
         }
     }
-    modem_manager_request_ppp_reconnect();
+
     return ESP_OK;
+}
+
+void modem_manager_safe_power_off(void)
+{
+    char resp[64] = {0};
+    ESP_LOGI(TAG, "Safe modem shutdown: sending AT+CPOF before cutting VVBAT (GPIO33)...");
+    if (modem_manager_send_at("AT+CPOF", resp, sizeof(resp), 2000, NULL) == ESP_OK) {
+        /* Per A7670/SIM7670G Hardware Design Section 3.2.2 & Table 12: wait >= 2s (Toff)
+         * so NOR flash flushes and the internal PMU powers down cleanly before VVBAT is cut. */
+        ESP_LOGI(TAG, "AT+CPOF accepted — waiting 2500ms (Toff) before cutting GPIO33...");
+        vTaskDelay(pdMS_TO_TICKS(2500));
+    } else {
+        ESP_LOGW(TAG, "AT+CPOF did not respond — modem may already be powered off");
+    }
+    board_modem_power_set(false);
+}
+
+bool modem_manager_is_cellular_data_ready(void)
+{
+    if (!s_state_mutex) {
+        return false;
+    }
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    bool ready = s_status.uart_ready && !s_status.flight_mode &&
+                 (s_status.cgatt_state == 1 || s_status.pdp_active == 1 || s_status.pdp_ip[0] != '\0');
+    xSemaphoreGive(s_state_mutex);
+    return ready;
+}
+
+/* Internal UART1 AT helper called with s_uart_mutex already held */
+static esp_err_t uart_at_cmd_locked(const char *cmd, char *resp_buf, size_t resp_len, uint32_t timeout_ms)
+{
+    uart_flush_input(CONFIG_MODEM_UART_NUM);
+    uart_write_bytes(CONFIG_MODEM_UART_NUM, cmd, strlen(cmd));
+    uart_write_bytes(CONFIG_MODEM_UART_NUM, "\r\n", 2);
+
+    size_t total = 0;
+    resp_buf[0] = '\0';
+    esp_err_t res = ESP_ERR_TIMEOUT;
+    int64_t deadline = esp_timer_get_time() + ((int64_t)timeout_ms * 1000LL);
+
+    while (esp_timer_get_time() < deadline) {
+        size_t avail = resp_len - 1 - total;
+        if (avail == 0) break;
+        int r = uart_read_bytes(CONFIG_MODEM_UART_NUM, (uint8_t *)(resp_buf + total), avail, pdMS_TO_TICKS(40));
+        if (r > 0) {
+            total += (size_t)r;
+            resp_buf[total] = '\0';
+            if (buffer_has_final_result(resp_buf, &res)) {
+                break;
+            }
+        }
+    }
+    return res;
+}
+
+static const char *simcom_http_err_str(int code)
+{
+    switch (code) {
+        case 600: return "Not HTTP PDU";
+        case 601: return "Network Error";
+        case 602: return "No Memory";
+        case 603: return "DNS Error";
+        case 604: return "Stack Busy";
+        case 701: return "Alert State";
+        case 702: return "Unknown Error";
+        case 703: return "Busy";
+        case 704: return "Connection Closed";
+        case 705: return "Timeout";
+        case 706: return "Socket TX/RX Failed";
+        case 708: return "Invalid Parameter";
+        case 709: return "Network Error";
+        case 710: return "SSL Session Start Failed";
+        case 711: return "Wrong State";
+        case 712: return "Socket Create Failed";
+        case 713: return "DNS Failed";
+        case 714: return "Connect Socket Failed";
+        case 715: return "TLS Handshake Failed";
+        case 716: return "Close Socket Failed";
+        case 717: return "No Network";
+        case 718: return "Send Data Timeout";
+        case 719: return "CA Certificate Missing";
+        default:  return NULL;
+    }
+}
+
+esp_err_t modem_manager_http_post(const char *url, const char *api_key,
+                                  const char *json_body, size_t body_len,
+                                  int *out_http_status)
+{
+    if (out_http_status) *out_http_status = 0;
+    if (!url || !url[0] || !json_body || body_len == 0 || !s_uart_mutex) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (xSemaphoreTake(s_uart_mutex, pdMS_TO_TICKS(15000)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    char cmd[512];
+    char resp[512];
+    esp_err_t err = ESP_FAIL;
+    bool is_https = (strncasecmp(url, "https://", 8) == 0);
+
+    /* 1. Per A76XX SSL Application Note (Section 1.4 & 3.2): configure SSL context 0
+     *    before HTTPINIT when using HTTPS. authmode=0 disables server certificate
+     *    verification so self-signed, expired, or invalid certificates are accepted. */
+    if (is_https) {
+        uart_at_cmd_locked("AT+CSSLCFG=\"sslversion\",0,4", resp, sizeof(resp), 2000);
+        uart_at_cmd_locked("AT+CSSLCFG=\"authmode\",0,0", resp, sizeof(resp), 2000);
+        /* Ignore local RTC time vs cert validity & enable SNI (best-effort across FW revs) */
+        uart_at_cmd_locked("AT+CSSLCFG=\"ignorelocaltime\",0,1", resp, sizeof(resp), 2000);
+        uart_at_cmd_locked("AT+CSSLCFG=\"enableSNI\",0,1", resp, sizeof(resp), 2000);
+    }
+
+    /* 2. Per A76XX HTTP(S) Application Note (Section 1.4): clean up any stale session,
+     *    then initialize HTTP(S) service (also ensures PDP context is active). */
+    uart_at_cmd_locked("AT+HTTPTERM", resp, sizeof(resp), 1000);
+    err = uart_at_cmd_locked("AT+HTTPINIT", resp, sizeof(resp), 3000);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "UART1 HTTP: AT+HTTPINIT failed (%s): %s", esp_err_to_name(err), resp);
+        goto cleanup;
+    }
+
+    /* 3. Bind SSL context 0 for HTTPS right after AT+HTTPINIT (Section 1.4 Flowchart) */
+    if (is_https) {
+        err = uart_at_cmd_locked("AT+HTTPPARA=\"SSLCFG\",0", resp, sizeof(resp), 2000);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "UART1 HTTP: SSLCFG=0 failed (%s) — continuing with default SSL ctx",
+                     esp_err_to_name(err));
+        }
+    }
+
+    /* 4. Configure URL, timeouts, Content-Type, and optional X-API-Key header */
+    snprintf(cmd, sizeof(cmd), "AT+HTTPPARA=\"URL\",\"%s\"", url);
+    err = uart_at_cmd_locked(cmd, resp, sizeof(resp), 3000);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "UART1 HTTP: URL para failed (%s)", esp_err_to_name(err));
+        goto cleanup;
+    }
+
+    /* Keep connect/receive timeouts bounded (optional per Section 1.4) */
+    uart_at_cmd_locked("AT+HTTPPARA=\"CONNECTTO\",20", resp, sizeof(resp), 2000);
+    uart_at_cmd_locked("AT+HTTPPARA=\"RECVTO\",20", resp, sizeof(resp), 2000);
+
+    err = uart_at_cmd_locked("AT+HTTPPARA=\"CONTENT\",\"application/json\"", resp, sizeof(resp), 2000);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "UART1 HTTP: CONTENT para failed (%s)", esp_err_to_name(err));
+        goto cleanup;
+    }
+
+    if (api_key && api_key[0]) {
+        snprintf(cmd, sizeof(cmd), "AT+HTTPPARA=\"USERDATA\",\"X-API-Key: %s\"", api_key);
+        uart_at_cmd_locked(cmd, resp, sizeof(resp), 2000);
+    }
+
+    /* 5. Upload JSON body via AT+HTTPDATA=<len>,10000 (10000 is valid in both ms and s FW builds) */
+    snprintf(cmd, sizeof(cmd), "AT+HTTPDATA=%u,10000", (unsigned)body_len);
+    uart_flush_input(CONFIG_MODEM_UART_NUM);
+    uart_write_bytes(CONFIG_MODEM_UART_NUM, cmd, strlen(cmd));
+    uart_write_bytes(CONFIG_MODEM_UART_NUM, "\r\n", 2);
+
+    bool got_download = false;
+    size_t total = 0;
+    resp[0] = '\0';
+    int64_t dl_deadline = esp_timer_get_time() + 5000000LL;
+    while (esp_timer_get_time() < dl_deadline) {
+        int r = uart_read_bytes(CONFIG_MODEM_UART_NUM, (uint8_t *)(resp + total), sizeof(resp) - 1 - total, pdMS_TO_TICKS(40));
+        if (r > 0) {
+            total += (size_t)r;
+            resp[total] = '\0';
+            if (strstr(resp, "DOWNLOAD") != NULL) {
+                got_download = true;
+                break;
+            }
+            if (strstr(resp, "ERROR") != NULL) {
+                break;
+            }
+        }
+    }
+    if (!got_download) {
+        ESP_LOGW(TAG, "UART1 HTTP: did not receive DOWNLOAD prompt (resp=%s)", resp);
+        err = ESP_FAIL;
+        goto cleanup;
+    }
+
+    /* Stream JSON payload in 512-byte chunks */
+    size_t sent = 0;
+    while (sent < body_len) {
+        size_t chunk = (body_len - sent > 512) ? 512 : (body_len - sent);
+        uart_write_bytes(CONFIG_MODEM_UART_NUM, json_body + sent, chunk);
+        uart_wait_tx_done(CONFIG_MODEM_UART_NUM, pdMS_TO_TICKS(2000));
+        sent += chunk;
+    }
+
+    /* Wait for OK after payload transfer */
+    total = 0;
+    resp[0] = '\0';
+    err = ESP_ERR_TIMEOUT;
+    int64_t ok_deadline = esp_timer_get_time() + 10000000LL;
+    while (esp_timer_get_time() < ok_deadline) {
+        int r = uart_read_bytes(CONFIG_MODEM_UART_NUM, (uint8_t *)(resp + total), sizeof(resp) - 1 - total, pdMS_TO_TICKS(40));
+        if (r > 0) {
+            total += (size_t)r;
+            resp[total] = '\0';
+            if (buffer_has_final_result(resp, &err)) {
+                break;
+            }
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "UART1 HTTP: HTTPDATA transfer failed (%s)", esp_err_to_name(err));
+        goto cleanup;
+    }
+
+    /* 6. Execute HTTP(S) POST (AT+HTTPACTION=1) and wait for +HTTPACTION: 1,<status>,<len> URC */
+    uart_flush_input(CONFIG_MODEM_UART_NUM);
+    uart_write_bytes(CONFIG_MODEM_UART_NUM, "AT+HTTPACTION=1\r\n", 17);
+
+    total = 0;
+    resp[0] = '\0';
+    int http_status = 0;
+    bool got_action = false;
+    int64_t act_deadline = esp_timer_get_time() + 30000000LL;
+    while (esp_timer_get_time() < act_deadline) {
+        size_t avail = sizeof(resp) - 1 - total;
+        if (avail == 0) {
+            /* Keep tail of buffer if verbose output arrives */
+            memmove(resp, resp + sizeof(resp) / 2, sizeof(resp) / 2);
+            total = sizeof(resp) / 2 - 1;
+            resp[total] = '\0';
+            avail = sizeof(resp) - 1 - total;
+        }
+        int r = uart_read_bytes(CONFIG_MODEM_UART_NUM, (uint8_t *)(resp + total), avail, pdMS_TO_TICKS(50));
+        if (r > 0) {
+            total += (size_t)r;
+            resp[total] = '\0';
+            const char *p = strstr(resp, "+HTTPACTION:");
+            if (p && (strchr(p, '\n') || strchr(p, '\r'))) {
+                int method = 0, st = 0, dlen = 0;
+                if (sscanf(p + 12, " %d,%d,%d", &method, &st, &dlen) >= 2) {
+                    http_status = st;
+                    got_action = true;
+                    break;
+                }
+            }
+            if (strstr(resp, "ERROR") != NULL && !strstr(resp, "+HTTPACTION:")) {
+                break;
+            }
+        }
+    }
+
+    if (got_action) {
+        if (out_http_status) *out_http_status = http_status;
+        const char *err_desc = simcom_http_err_str(http_status);
+        if (err_desc) {
+            ESP_LOGW(TAG, "UART1 HTTP POST %s (%u B) -> SIMCom error %d (%s)",
+                     url, (unsigned)body_len, http_status, err_desc);
+        } else {
+            ESP_LOGI(TAG, "UART1 HTTP POST %s (%u B) -> HTTP %d",
+                     url, (unsigned)body_len, http_status);
+        }
+        err = ESP_OK;
+    } else {
+        ESP_LOGW(TAG, "UART1 HTTP: AT+HTTPACTION=1 timed out or failed (resp=%s)", resp);
+        err = ESP_ERR_TIMEOUT;
+    }
+
+cleanup:
+    uart_at_cmd_locked("AT+HTTPTERM", resp, sizeof(resp), 1500);
+    xSemaphoreGive(s_uart_mutex);
+    return err;
 }
 
 esp_err_t modem_manager_clear_stored_apn(void)

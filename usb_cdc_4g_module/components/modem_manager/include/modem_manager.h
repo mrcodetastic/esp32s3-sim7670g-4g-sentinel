@@ -109,6 +109,8 @@ typedef struct {
     int cgreg_stat;    /* GPRS registration (AT+CGREG?): 0..5, 6, 11 */
     int cgatt_state;   /* Packet domain attach (AT+CGATT?): 0 or 1 */
     int pdp_active;    /* PDP context 1 active (AT+CGACT?): 0 or 1 */
+    int cfun_mode;     /* Modem functionality (AT+CFUN?): 0=min, 1=full, 4=flight, -1=unknown */
+    bool flight_mode;  /* True when AT+CFUN=4 (cellular RF off, GNSS active) */
     char operator_name[48];
     char access_tech[48]; /* from AT+CPSI? e.g. LTE (EUTRAN-BAND3) */
     char cnsmod_mode[24]; /* from AT+CNSMOD? e.g. LTE, GSM */
@@ -278,6 +280,31 @@ esp_err_t modem_manager_request_ppp_reconnect(void);
  * @brief Reset the 4G modem (AT+CFUN=1,1 or hardware VVBAT power cycle).
  */
 esp_err_t modem_manager_reset_modem(bool hard_power_cycle);
+
+/**
+ * @brief Switch modem between Flight Mode (AT+CFUN=4, cellular RF off, GNSS active)
+ *        and Normal Operation (AT+CFUN=1). Suppresses RNDIS auto-reconnect while in flight mode.
+ */
+esp_err_t modem_manager_set_flight_mode(bool enable);
+
+/**
+ * @brief Gracefully shut down the SIM7670G before cutting VVBAT (per Hardware Design Section 3.2.2):
+ *        sends AT+CPOF, waits 2.5s (Toff >= 2s) for flash flush & PMU power-off, then drives GPIO33 LOW.
+ */
+void modem_manager_safe_power_off(void);
+
+/**
+ * @brief Return true when UART1 AT link is synced, modem is not in flight mode, and LTE packet domain is attached.
+ */
+bool modem_manager_is_cellular_data_ready(void);
+
+/**
+ * @brief Perform an HTTP/HTTPS POST of a JSON payload directly through the SIM7670G over UART1
+ *        (AT+HTTPINIT / AT+HTTPPARA / AT+HTTPDATA / AT+HTTPACTION=1 / AT+HTTPTERM).
+ */
+esp_err_t modem_manager_http_post(const char *url, const char *api_key,
+                                  const char *json_body, size_t body_len,
+                                  int *out_http_status);
 
 /**
  * @brief Explicitly flush the modem's NV-stored CID 1 APN (AT+CFUN=0 -> AT+CGDCONT=1,"IP","" -> AT+CFUN=1)

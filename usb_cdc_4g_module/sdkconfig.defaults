@@ -66,3 +66,8 @@ CONFIG_USBH_CDC_CONTROL_TRANSFER_BUFFER_SIZE=1025
 # Allow optional TLS certificate verification skip for self-hosted trip logger endpoints
 CONFIG_ESP_TLS_INSECURE=y
 CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY=y
+
+# Keep ESP32-S3 Brownout Detector at its lowest/most tolerant threshold (LVL_SEL_7 = 2.44V on S3)
+# to maximize headroom during SIM7670G VVBAT inrush and LTE TX bursts while still protecting flash.
+CONFIG_ESP_BROWNOUT_DET=y
+CONFIG_ESP_BROWNOUT_DET_LVL_SEL_7=y

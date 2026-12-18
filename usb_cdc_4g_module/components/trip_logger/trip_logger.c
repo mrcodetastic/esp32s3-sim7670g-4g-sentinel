@@ -51,7 +51,8 @@ static const char *TAG = "trip_logger";
 #define PUSH_PAYLOAD_BUF_SIZE   20480
 #define MOTION_START_TICKS      10                  /* 10 * 200ms = 2.0s sustained motion to start trip */
 #define MOTION_KEEP_TICKS       3                   /* 3 * 200ms = 0.6s sustained MPU motion to reset stillness timer */
-#define SLEEP_TEST_WIFI_IDLE_S  120                 /* 2 minutes with no Wi-Fi clients -> Wi-Fi OFF + deep sleep */
+#define CAR_TRACKER_WIFI_IDLE_S 120                 /* Car Tracker: 2 minutes with no Wi-Fi clients -> Wi-Fi OFF */
+#define SLEEP_TEST_IDLE_TIMEOUT_S 40                /* Sleep Test: 40s with no motion & no Wi-Fi clients -> back to sleep */
 
 #define EV_PUSH_NOW_BIT         BIT0
 
@@ -489,6 +490,8 @@ static void enqueue_record(const char *event_name, const char *end_reason,
     cJSON *bj = cJSON_AddObjectToObject(rec, "battery");
     cJSON_AddNumberToObject(bj, "voltage_v", bat ? bat->voltage_v : 0.0f);
     cJSON_AddNumberToObject(bj, "soc_pct", bat ? bat->percent : 0.0f);
+    cJSON_AddStringToObject(bj, "state", bat ? battery_monitor_state_str(bat->state) : "unavailable");
+    cJSON_AddBoolToObject(bj, "usb_power", bat ? bat->usb_power : false);
 
     /* Running / final trip summary */
     cJSON *ts = cJSON_AddObjectToObject(rec, "trip");
@@ -618,6 +621,121 @@ static void end_active_trip_internal(const char *reason)
 
 static void enter_lowest_power_deep_sleep(void);
 
+/*
+ * Car Tracker post-trip upload helper:
+ *  - If 4G is in Flight Mode (AT+CFUN=4), wakes ONLY 4G (AT+CFUN=1, Wi-Fi remains OFF)
+ *    and waits up to 45s for RNDIS IP connectivity.
+ *  - Triggers EV_PUSH_NOW_BIT and waits for the LittleFS queue to drain (up to 30s stall / 90s max).
+ *  - Monitors MPU-6050 during the wait; if sustained vehicle motion resumes, aborts sleep
+ *    and returns false so a new trip can begin.
+ */
+static bool car_tracker_wake_4g_and_upload(const trip_logger_config_t *cfg, bool *in_out_flight_mode)
+{
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    uint32_t queued = s_status.queued_records;
+    xSemaphoreGive(s_state_mutex);
+
+    if (queued == 0 || !cfg || cfg->endpoint_url[0] == '\0') {
+        ESP_LOGI(TAG, "Car Tracker: no upload needed (queued=%u, endpoint=%s) — proceeding to parked sleep",
+                 (unsigned)queued, (cfg && cfg->endpoint_url[0]) ? "set" : "none");
+        return true;
+    }
+
+    modem_status_t mst = {0};
+    modem_manager_get_status(&mst);
+
+    bool need_wake_4g = mst.flight_mode || (in_out_flight_mode && *in_out_flight_mode);
+    if (need_wake_4g) {
+        ESP_LOGI(TAG, "Car Tracker: trip finalized (%u queued) — waking 4G radio (AT+CFUN=1, Wi-Fi stays OFF)...",
+                 (unsigned)queued);
+        esp_err_t err = modem_manager_set_flight_mode(false);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Car Tracker: AT+CFUN=1 failed (%s) — records remain safely queued in LittleFS",
+                     esp_err_to_name(err));
+            return true;
+        }
+        if (in_out_flight_mode) {
+            *in_out_flight_mode = false;
+        }
+    }
+
+    /* Stage 1: Wait up to 45s for 4G cellular data readiness (UART1 LTE attach in Car Tracker mode) */
+    int motion_ticks = 0;
+    bool cellular_connected = false;
+    for (int w = 0; w < 90; w++) {
+        modem_manager_get_status(&mst);
+        if (modem_manager_is_cellular_data_ready() || mst.ppp_state == MODEM_PPP_STATE_CONNECTED) {
+            cellular_connected = true;
+            break;
+        }
+
+        mpu6050_status_t imu = {0};
+        mpu6050_get_status(&imu);
+        if (imu.present && imu.linear_g >= cfg->motion_g_threshold) {
+            if (++motion_ticks >= 3) {
+                ESP_LOGI(TAG, "Car Tracker: sustained motion resumed during 4G wake — aborting parked sleep");
+                return false;
+            }
+        } else {
+            motion_ticks = 0;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+
+    if (!cellular_connected) {
+        ESP_LOGW(TAG, "Car Tracker: 4G cellular did not attach within 45s — records remain queued in LittleFS");
+        return true;
+    }
+
+    /* Stage 2: Wake push task immediately and wait for LittleFS queue to drain */
+    ESP_LOGI(TAG, "Car Tracker: 4G attached — uploading %u queued records via UART1 before parked sleep...",
+             (unsigned)queued);
+    if (s_push_evg) {
+        xEventGroupSetBits(s_push_evg, EV_PUSH_NOW_BIT);
+    }
+
+    uint32_t prev_rem = queued;
+    uint32_t stall_ms = 0;
+    uint32_t total_ms = 0;
+    motion_ticks = 0;
+
+    while (stall_ms < 30000 && total_ms < 90000) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        total_ms += 500;
+
+        mpu6050_status_t imu = {0};
+        mpu6050_get_status(&imu);
+        if (imu.present && imu.linear_g >= cfg->motion_g_threshold) {
+            if (++motion_ticks >= 3) {
+                ESP_LOGI(TAG, "Car Tracker: sustained motion resumed during upload — aborting parked sleep");
+                return false;
+            }
+        } else {
+            motion_ticks = 0;
+        }
+
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        uint32_t rem = s_status.queued_records;
+        xSemaphoreGive(s_state_mutex);
+
+        if (rem == 0) {
+            ESP_LOGI(TAG, "Car Tracker: upload complete (queue empty) — entering parked sleep");
+            return true;
+        }
+        if (rem < prev_rem) {
+            prev_rem = rem;
+            stall_ms = 0;
+        } else {
+            stall_ms += 500;
+        }
+    }
+
+    ESP_LOGW(TAG, "Car Tracker: %u records still queued after upload wait — remaining safely queued in LittleFS",
+             (unsigned)prev_rem);
+    return true;
+}
+
 /* --------------------------------------------------------------------------
  * Trip Sampling & Aggregation Task (5 Hz MPU sampling)
  * -------------------------------------------------------------------------- */
@@ -628,6 +746,9 @@ static void trip_sampler_task(void *arg)
     int64_t idle_since_us = esp_timer_get_time();
     uint32_t tracker_wifi_idle_ticks = 0;
     bool tracker_wifi_stopped = false;
+    bool tracker_gps_locked_ever = false;
+    bool tracker_flight_mode_entered = false;
+    int64_t last_flight_mode_try_us = 0;
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(200)); /* 5 Hz */
@@ -644,15 +765,16 @@ static void trip_sampler_task(void *arg)
                 tracker_wifi_idle_ticks = 0;
             } else {
                 tracker_wifi_idle_ticks++;
-                if (tracker_wifi_idle_ticks >= (SLEEP_TEST_WIFI_IDLE_S * 5)) {
+                if (tracker_wifi_idle_ticks >= (CAR_TRACKER_WIFI_IDLE_S * 5)) {
                     ESP_LOGI(TAG, "Car Tracker: no Wi-Fi clients for %us — stopping Wi-Fi radio to save power",
-                             (unsigned)SLEEP_TEST_WIFI_IDLE_S);
+                             (unsigned)CAR_TRACKER_WIFI_IDLE_S);
                     esp_wifi_stop();
                     tracker_wifi_stopped = true;
                 }
             }
         } else if (!is_car_tracker) {
             tracker_wifi_idle_ticks = 0;
+            tracker_flight_mode_entered = false;
         }
 
         mpu6050_status_t imu = {0};
@@ -661,6 +783,30 @@ static void trip_sampler_task(void *arg)
         modem_manager_get_current_location(&loc, NULL);
 
         int64_t now_us = esp_timer_get_time();
+
+        if (loc.valid) {
+            tracker_gps_locked_ever = true;
+        }
+
+        /* In Car Tracker mode: once Wi-Fi has timed out AND GPS has locked, put 4G into Flight Mode (AT+CFUN=4)
+         * to save cellular RF power while GNSS keeps logging the trip to LittleFS. */
+        if (is_car_tracker && tracker_wifi_stopped && tracker_gps_locked_ever &&
+            !tracker_flight_mode_entered && s_rtc_sleep_test_phase == SLEEP_TEST_IDLE &&
+            (now_us - last_flight_mode_try_us) >= 15000000LL) {
+            modem_status_t mst = {0};
+            modem_manager_get_status(&mst);
+            if (mst.flight_mode) {
+                tracker_flight_mode_entered = true;
+            } else if (mst.uart_ready) {
+                last_flight_mode_try_us = now_us;
+                ESP_LOGI(TAG, "Car Tracker: Wi-Fi off & GPS locked — entering 4G Flight Mode (AT+CFUN=4) to save power");
+                if (modem_manager_set_flight_mode(true) == ESP_OK) {
+                    tracker_flight_mode_entered = true;
+                } else {
+                    ESP_LOGW(TAG, "Car Tracker: failed to enter Flight Mode (AT+CFUN=4), will retry in 15s");
+                }
+            }
+        }
 
         bool imu_above = (imu.present && imu.linear_g >= cfg.motion_g_threshold);
         if (imu_above) {
@@ -806,17 +952,13 @@ static void trip_sampler_task(void *arg)
             end_active_trip_internal("idle_timeout");
             idle_since_us = esp_timer_get_time();
 
-            /* In Car Tracker mode: wait briefly for trip upload to drain, then enter parked sleep */
+            /* In Car Tracker mode: wake 4G only (AT+CFUN=1) if in flight mode, upload queued trip, then sleep */
             if (is_car_tracker && s_rtc_sleep_test_phase == SLEEP_TEST_IDLE) {
-                ESP_LOGI(TAG, "Car Tracker: trip finalized — waiting up to 20s for upload before parked sleep...");
-                for (int w = 0; w < 40; w++) {
-                    vTaskDelay(pdMS_TO_TICKS(500));
-                    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-                    uint32_t rem = s_status.queued_records;
-                    xSemaphoreGive(s_state_mutex);
-                    if (rem == 0) break;
+                if (car_tracker_wake_4g_and_upload(&cfg, &tracker_flight_mode_entered)) {
+                    enter_lowest_power_deep_sleep();
+                } else {
+                    idle_since_us = esp_timer_get_time();
                 }
-                enter_lowest_power_deep_sleep();
             }
         }
     }
@@ -912,39 +1054,54 @@ static esp_err_t push_one_batch(const trip_logger_config_t *cfg, uint32_t *out_s
     payload[pos++] = '}';
     payload[pos] = '\0';
 
-    esp_http_client_config_t http_cfg = {
-        .url = cfg->endpoint_url,
-        .method = HTTP_METHOD_POST,
-        .timeout_ms = 15000,
-        .buffer_size = 1024,
-        .buffer_size_tx = 2048,
-    };
+    /* In Car Tracker mode (or whenever USB RNDIS is unavailable), upload directly over UART1
+     * using the SIM7670G's built-in AT HTTP(S) stack. */
+    modem_status_t mst = {0};
+    modem_manager_get_status(&mst);
+    bool use_uart_http = (cfg->device_mode == DEVICE_MODE_CAR_TRACKER) ||
+                         (mst.ppp_state != MODEM_PPP_STATE_CONNECTED);
 
-    if (strncasecmp(cfg->endpoint_url, "https://", 8) == 0) {
-        if (cfg->tls_skip_verify) {
-            http_cfg.skip_cert_common_name_check = true;
-            http_cfg.crt_bundle_attach = NULL;
-        } else {
-            http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
-        }
-    }
+    esp_err_t err = ESP_FAIL;
+    int status_code = 0;
 
-    esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
-    if (!client) {
+    if (use_uart_http) {
+        err = modem_manager_http_post(cfg->endpoint_url, cfg->api_key, payload, pos, &status_code);
         free(payload);
-        return ESP_FAIL;
-    }
+    } else {
+        esp_http_client_config_t http_cfg = {
+            .url = cfg->endpoint_url,
+            .method = HTTP_METHOD_POST,
+            .timeout_ms = 15000,
+            .buffer_size = 1024,
+            .buffer_size_tx = 2048,
+        };
 
-    esp_http_client_set_header(client, "Content-Type", "application/json");
-    if (cfg->api_key[0]) {
-        esp_http_client_set_header(client, "X-API-Key", cfg->api_key);
-    }
-    esp_http_client_set_post_field(client, payload, (int)pos);
+        if (strncasecmp(cfg->endpoint_url, "https://", 8) == 0) {
+            if (cfg->tls_skip_verify) {
+                http_cfg.skip_cert_common_name_check = true;
+                http_cfg.crt_bundle_attach = NULL;
+            } else {
+                http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
+            }
+        }
 
-    esp_err_t err = esp_http_client_perform(client);
-    int status_code = esp_http_client_get_status_code(client);
-    esp_http_client_cleanup(client);
-    free(payload);
+        esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
+        if (!client) {
+            free(payload);
+            return ESP_FAIL;
+        }
+
+        esp_http_client_set_header(client, "Content-Type", "application/json");
+        if (cfg->api_key[0]) {
+            esp_http_client_set_header(client, "X-API-Key", cfg->api_key);
+        }
+        esp_http_client_set_post_field(client, payload, (int)pos);
+
+        err = esp_http_client_perform(client);
+        status_code = esp_http_client_get_status_code(client);
+        esp_http_client_cleanup(client);
+        free(payload);
+    }
 
     uint32_t now_s = (uint32_t)(esp_timer_get_time() / 1000000LL);
     if (err == ESP_OK && status_code >= 200 && status_code < 300) {
@@ -1008,12 +1165,15 @@ static void trip_push_task(void *arg)
             continue;
         }
 
-        /* Only attempt push if 4G PPP is connected */
+        /* Attempt push if 4G cellular data is ready (UART1 LTE attach or RNDIS) */
         modem_status_t mst = {0};
         modem_manager_get_status(&mst);
-        if (mst.ppp_state != MODEM_PPP_STATE_CONNECTED) {
+        bool data_ready = (cfg.device_mode == DEVICE_MODE_CAR_TRACKER)
+                              ? modem_manager_is_cellular_data_ready()
+                              : (mst.ppp_state == MODEM_PPP_STATE_CONNECTED || modem_manager_is_cellular_data_ready());
+        if (!data_ready) {
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-            strlcpy(s_status.last_push_error, "Deferred: 4G PPP not connected", sizeof(s_status.last_push_error));
+            strlcpy(s_status.last_push_error, "Deferred: 4G cellular not attached", sizeof(s_status.last_push_error));
             xSemaphoreGive(s_state_mutex);
             if (backoff_sec < 120) backoff_sec = (backoff_sec * 2 > 120) ? 120 : (backoff_sec * 2);
             continue;
@@ -1099,6 +1259,10 @@ static void enter_lowest_power_deep_sleep(void)
     esp_wifi_stop();
     status_led_pause(true);
     status_led_set_direct_rgb(0, 0, 0);
+
+    /* Gracefully power off SIM7670G via AT+CPOF + 2.5s Toff BEFORE cutting GPIO33 VVBAT
+     * (per A7670/SIM7670G Hardware Design Section 3.2.2 to prevent NOR flash corruption). */
+    modem_manager_safe_power_off();
     vTaskDelay(pdMS_TO_TICKS(150));
 
     if (cfg.sleep_light_pulse) {
@@ -1131,25 +1295,38 @@ static void sleep_test_delay_enter_task(void *arg)
 static void sleep_test_supervisor_task(void *arg)
 {
     (void)arg;
-    ESP_LOGI(TAG, "Sleep Test Phase 1 Awake: waiting for GPS fix to log & monitoring Wi-Fi idle (120s)...");
-    bool trip_started_for_test = false;
+    ESP_LOGI(TAG, "Sleep Test Awake (wake #%u): 4G radio & GPS starting; will return to sleep after %us with no movement and no Wi-Fi clients",
+             (unsigned)s_rtc_sleep_test_wakes, (unsigned)SLEEP_TEST_IDLE_TIMEOUT_S);
 
-    while (s_rtc_sleep_test_phase == SLEEP_TEST_PHASE1_AWAKE_LOGGING) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+    uint32_t idle_ticks = 0;
+    uint32_t motion_streak = 0;
 
-        /* 1. Once GPS location is fixed, begin logging data */
+    while (s_rtc_sleep_test_phase == SLEEP_TEST_AWAKE) {
+        vTaskDelay(pdMS_TO_TICKS(200)); /* 5 Hz so brief bumps/movement are never missed */
+
+        trip_logger_config_t cfg;
+        trip_logger_get_config(&cfg);
+
+        /* 1. Track whether GPS fix has been acquired since wake (for UI visibility) */
         modem_location_t loc = {0};
         modem_manager_get_current_location(&loc, NULL);
         if (loc.valid) {
             s_rtc_sleep_test_gps_fixed = true;
-            if (!trip_started_for_test) {
-                trip_started_for_test = true;
-                trip_logger_manual_start();
-                ESP_LOGI(TAG, "Sleep Test: GPS fixed — started logging trip data");
-            }
         }
 
-        /* 2. Check connected Wi-Fi SoftAP clients */
+        /* 2. Check MPU-6050 movement: require 2 consecutive samples (~0.4s) above >= 0.20 g
+         *    (or higher if configured) so minor bumps/vibration don't reset the 40s countdown. */
+        mpu6050_status_t imu = {0};
+        mpu6050_get_status(&imu);
+        float thr_g = (cfg.motion_g_threshold > 0.20f) ? cfg.motion_g_threshold : 0.20f;
+        if (imu.present && imu.linear_g >= thr_g) {
+            motion_streak++;
+        } else {
+            motion_streak = 0;
+        }
+        bool moving = (motion_streak >= 2);
+
+        /* 3. Check connected Wi-Fi SoftAP clients */
         wifi_sta_list_t sta_list = {0};
         int clients = 0;
         if (esp_wifi_ap_get_sta_list(&sta_list) == ESP_OK) {
@@ -1157,22 +1334,20 @@ static void sleep_test_supervisor_task(void *arg)
         }
         s_sleep_test_ap_clients = clients;
 
-        if (clients > 0) {
-            s_sleep_test_wifi_idle_sec = 0;
+        /* Any movement OR any connected Wi-Fi client resets the 40s sleep countdown */
+        if (moving || clients > 0) {
+            idle_ticks = 0;
         } else {
-            s_sleep_test_wifi_idle_sec++;
+            idle_ticks++;
         }
+        s_sleep_test_wifi_idle_sec = idle_ticks / 5;
 
-        /* After 2 minutes (120s) with no Wi-Fi clients: turn off Wi-Fi radio and go back to sleep */
-        if (s_sleep_test_wifi_idle_sec >= SLEEP_TEST_WIFI_IDLE_S) {
-            ESP_LOGI(TAG, "Sleep Test: No Wi-Fi clients for %us — shutting down Wi-Fi radio & entering Phase 2 deep sleep",
-                     (unsigned)SLEEP_TEST_WIFI_IDLE_S);
+        /* After 40s with no movement and no Wi-Fi connection: go back to sleep (GPIO33 LOW) */
+        if (idle_ticks >= (SLEEP_TEST_IDLE_TIMEOUT_S * 5)) {
+            ESP_LOGI(TAG, "Sleep Test: no movement and no Wi-Fi clients for %us — cutting GPIO33 & returning to sleep",
+                     (unsigned)SLEEP_TEST_IDLE_TIMEOUT_S);
             s_rtc_sleep_test_wifi_off = true;
-            if (trip_started_for_test) {
-                trip_logger_manual_end("sleep_test_phase1");
-                vTaskDelay(pdMS_TO_TICKS(1000));
-            }
-            s_rtc_sleep_test_phase = SLEEP_TEST_PHASE2_SLEEPING;
+            s_rtc_sleep_test_phase = SLEEP_TEST_SLEEPING;
             enter_lowest_power_deep_sleep();
         }
     }
@@ -1212,17 +1387,14 @@ esp_err_t trip_logger_init(void)
     esp_sleep_wakeup_cause_t wake = esp_sleep_get_wakeup_cause();
     s_sleep_test_woken_by_mpu = (wake == ESP_SLEEP_WAKEUP_EXT0) || s_rtc_light_sleep_mpu_wake;
     s_rtc_light_sleep_mpu_wake = false;
-    if (s_rtc_sleep_test_phase == SLEEP_TEST_PHASE1_SLEEPING) {
+    if (s_rtc_sleep_test_phase == SLEEP_TEST_SLEEPING) {
         s_rtc_sleep_test_wakes++;
-        s_rtc_sleep_test_phase = SLEEP_TEST_PHASE1_AWAKE_LOGGING;
-        ESP_LOGI(TAG, "Sleep Test: Wake #1 detected (MPU EXT0=%s) — entering Phase 1 awake/logging",
-                 s_sleep_test_woken_by_mpu ? "YES" : "NO");
+        s_rtc_sleep_test_phase = SLEEP_TEST_AWAKE;
+        s_rtc_sleep_test_gps_fixed = false;
+        s_sleep_test_wifi_idle_sec = 0;
+        ESP_LOGI(TAG, "Sleep Test: Wake #%u detected (MPU EXT0=%s) — ESP32-S3, 4G radio & GPS active",
+                 (unsigned)s_rtc_sleep_test_wakes, s_sleep_test_woken_by_mpu ? "YES" : "NO");
         xTaskCreate(sleep_test_supervisor_task, "sleep_test", 4096, NULL, 4, NULL);
-    } else if (s_rtc_sleep_test_phase == SLEEP_TEST_PHASE2_SLEEPING) {
-        s_rtc_sleep_test_wakes++;
-        s_rtc_sleep_test_phase = SLEEP_TEST_COMPLETED;
-        ESP_LOGI(TAG, "Sleep Test: Wake #2 detected (MPU EXT0=%s) — TEST COMPLETED!",
-                 s_sleep_test_woken_by_mpu ? "YES" : "NO");
     }
 
     ESP_LOGI(TAG, "Trip Logger initialized (enabled=%s, device=%s, log=%us, timeout=%us, drift=%um, queued=%u)",
@@ -1308,12 +1480,10 @@ esp_err_t trip_logger_clear_queue(void)
 const char *trip_logger_sleep_test_phase_str(sleep_test_phase_t phase)
 {
     switch (phase) {
-    case SLEEP_TEST_IDLE:                 return "idle";
-    case SLEEP_TEST_PHASE1_SLEEPING:      return "phase1_sleeping";
-    case SLEEP_TEST_PHASE1_AWAKE_LOGGING: return "phase1_awake";
-    case SLEEP_TEST_PHASE2_SLEEPING:      return "phase2_sleeping";
-    case SLEEP_TEST_COMPLETED:            return "completed";
-    default:                              return "unknown";
+    case SLEEP_TEST_IDLE:     return "idle";
+    case SLEEP_TEST_SLEEPING: return "sleeping";
+    case SLEEP_TEST_AWAKE:    return "awake";
+    default:                  return "unknown";
     }
 }
 
@@ -1326,13 +1496,13 @@ esp_err_t trip_logger_sleep_test_start(void)
         return ESP_ERR_NOT_FOUND;
     }
 
-    s_rtc_sleep_test_phase = SLEEP_TEST_PHASE1_SLEEPING;
+    s_rtc_sleep_test_phase = SLEEP_TEST_SLEEPING;
     s_rtc_sleep_test_wakes = 0;
     s_rtc_sleep_test_gps_fixed = false;
     s_rtc_sleep_test_wifi_off = false;
     s_sleep_test_wifi_idle_sec = 0;
 
-    ESP_LOGI(TAG, "Sleep & Wake-Up Test STARTED: entering Phase 1 deep sleep in 800 ms...");
+    ESP_LOGI(TAG, "Sleep & Wake-Up Test STARTED: cutting GPIO33 & entering sleep in 800 ms...");
     xTaskCreate(sleep_test_delay_enter_task, "sleep_test_go", 3072, NULL, 5, NULL);
     return ESP_OK;
 }
@@ -1391,28 +1561,23 @@ void trip_logger_sleep_test_get_status(sleep_test_status_t *out_status)
     out_status->gps_fix_acquired = s_rtc_sleep_test_gps_fixed;
     out_status->wifi_off_triggered = s_rtc_sleep_test_wifi_off;
     out_status->wifi_idle_sec = s_sleep_test_wifi_idle_sec;
-    out_status->wifi_idle_timeout_sec = SLEEP_TEST_WIFI_IDLE_S;
+    out_status->wifi_idle_timeout_sec = SLEEP_TEST_IDLE_TIMEOUT_S;
     out_status->ap_clients_connected = s_sleep_test_ap_clients;
     out_status->light_sleep_pulse = cfg.sleep_light_pulse;
 
     switch (out_status->phase) {
     case SLEEP_TEST_IDLE:
-        strlcpy(out_status->status_note, "Ready to start 2-cycle deep sleep & MPU wake test.", sizeof(out_status->status_note));
+        strlcpy(out_status->status_note, "Ready: enters sleep (GPIO33 OFF), wakes on motion, sleeps again after 40s idle.", sizeof(out_status->status_note));
         break;
-    case SLEEP_TEST_PHASE1_SLEEPING:
-        strlcpy(out_status->status_note, "Entering Phase 1 deep sleep (move MPU-6050 to wake)...", sizeof(out_status->status_note));
+    case SLEEP_TEST_SLEEPING:
+        strlcpy(out_status->status_note, "Entering sleep (GPIO33 OFF) — move MPU-6050 to wake ESP32-S3, 4G & GPS...", sizeof(out_status->status_note));
         break;
-    case SLEEP_TEST_PHASE1_AWAKE_LOGGING:
+    case SLEEP_TEST_AWAKE:
         snprintf(out_status->status_note, sizeof(out_status->status_note),
-                 "Wake #1 OK! GPS=%s. Disconnect Wi-Fi for %us to enter Phase 2 sleep.",
-                 out_status->gps_fix_acquired ? "FIXED (logging)" : "acquiring",
-                 (unsigned)SLEEP_TEST_WIFI_IDLE_S);
-        break;
-    case SLEEP_TEST_PHASE2_SLEEPING:
-        strlcpy(out_status->status_note, "Entering Phase 2 deep sleep (move MPU-6050 to finish test)...", sizeof(out_status->status_note));
-        break;
-    case SLEEP_TEST_COMPLETED:
-        strlcpy(out_status->status_note, "Test COMPLETE! Both MPU wake-up cycles & Wi-Fi idle sleep succeeded.", sizeof(out_status->status_note));
+                 "Awake (wake #%u, GPS=%s). No movement & no Wi-Fi for %us returns to sleep.",
+                 (unsigned)out_status->wake_count,
+                 out_status->gps_fix_acquired ? "FIXED" : "acquiring",
+                 (unsigned)SLEEP_TEST_IDLE_TIMEOUT_S);
         break;
     }
 }

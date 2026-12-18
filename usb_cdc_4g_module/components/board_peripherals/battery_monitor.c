@@ -18,11 +18,19 @@ static const char *TAG = "battery_mon";
 #define BAT_I2C_FREQ_HZ     100000
 #define MAX17048_ADDR       0x36
 
-#define MAX17048_REG_VCELL  0x02
-#define MAX17048_REG_SOC    0x04
-#define MAX17048_REG_CRATE  0x16
+#define MAX17048_REG_VCELL      0x02
+#define MAX17048_REG_SOC        0x04
+#define MAX17048_REG_MODE       0x06
+#define MAX17048_REG_VERSION    0x08
+#define MAX17048_REG_CRATE      0x16
+#define MAX17048_REG_STATUS     0x1A
 
-#define BAT_CACHE_TTL_MS    1500
+#define MAX17048_MODE_HIBSTAT   (1U << 12)
+
+/* U8 (SY8105IADC) drives VBAT to ~4.267V on USB; a real 18650 tops out at 4.20V */
+#define MAX17048_USB_POWER_V    4.23f
+
+#define BAT_CACHE_TTL_MS        1500
 
 static i2c_master_bus_handle_t s_i2c_bus = NULL;
 static i2c_master_dev_handle_t s_max17048 = NULL;
@@ -49,6 +57,8 @@ static void poll_max17048_locked(void)
     uint16_t vcell_raw = 0;
     uint16_t soc_raw = 0;
     uint16_t crate_raw = 0;
+    uint16_t mode_raw = 0;
+    uint16_t status_raw = 0;
 
     esp_err_t err_v = max17048_read_u16(MAX17048_REG_VCELL, &vcell_raw);
     esp_err_t err_s = max17048_read_u16(MAX17048_REG_SOC, &soc_raw);
@@ -56,11 +66,29 @@ static void poll_max17048_locked(void)
 
     if (err_v != ESP_OK || err_s != ESP_OK) {
         s_cached.present = false;
+        s_cached.usb_power = false;
         s_cached.voltage_v = 0.0f;
         s_cached.percent = 0.0f;
         s_cached.crate_pct_per_hr = 0.0f;
+        s_cached.status_flags = 0;
+        s_cached.hibernating = false;
         s_cached.state = BATTERY_STATE_UNAVAILABLE;
         return;
+    }
+
+    if (s_cached.ic_version == 0) {
+        uint16_t ver_raw = 0;
+        if (max17048_read_u16(MAX17048_REG_VERSION, &ver_raw) == ESP_OK) {
+            s_cached.ic_version = ver_raw;
+        }
+    }
+
+    if (max17048_read_u16(MAX17048_REG_MODE, &mode_raw) == ESP_OK) {
+        s_cached.hibernating = (mode_raw & MAX17048_MODE_HIBSTAT) != 0;
+    }
+    if (max17048_read_u16(MAX17048_REG_STATUS, &status_raw) == ESP_OK) {
+        /* Upper byte contains RI(0), VH(1), VL(2), VR(3), HD(4), SC(5) */
+        s_cached.status_flags = (uint8_t)((status_raw >> 8) & 0x3F);
     }
 
     float volts = (float)vcell_raw * 78.125f / 1000000.0f;
@@ -75,13 +103,18 @@ static void poll_max17048_locked(void)
         crate = (float)crate_signed * 0.208f;
     }
 
+    bool usb_pwr = (volts >= MAX17048_USB_POWER_V);
+
     s_cached.present = true;
+    s_cached.usb_power = usb_pwr;
     s_cached.voltage_v = volts;
     s_cached.percent = pct;
     s_cached.crate_pct_per_hr = crate;
     s_cached.last_read_uptime_sec = (uint32_t)(esp_timer_get_time() / 1000000ULL);
 
-    if (pct >= 99.0f && crate >= -0.25f && crate <= 0.5f) {
+    if (usb_pwr) {
+        s_cached.state = BATTERY_STATE_USB_POWER;
+    } else if (pct >= 99.0f && crate >= -0.25f && crate <= 0.5f) {
         s_cached.state = BATTERY_STATE_FULL;
     } else if (crate > 0.3f) {
         s_cached.state = BATTERY_STATE_CHARGING;
@@ -132,11 +165,13 @@ esp_err_t battery_monitor_init(void)
     float v = s_cached.voltage_v;
     float p = s_cached.percent;
     float c = s_cached.crate_pct_per_hr;
+    uint16_t ver = s_cached.ic_version;
+    battery_charge_state_t st = s_cached.state;
     xSemaphoreGive(s_mutex);
 
     if (present) {
-        ESP_LOGI(TAG, "MAX17048 detected on I2C(SDA=%d,SCL=%d): %.3fV, %.1f%%, rate=%.2f%%/hr",
-                 BAT_I2C_SDA_GPIO, BAT_I2C_SCL_GPIO, v, p, c);
+        ESP_LOGI(TAG, "MAX17048 (ver 0x%04X) detected on I2C(SDA=%d,SCL=%d): %.3fV, %.1f%%, rate=%.2f%%/hr, state=%s",
+                 ver, BAT_I2C_SDA_GPIO, BAT_I2C_SCL_GPIO, v, p, c, battery_monitor_state_str(st));
     } else {
         ESP_LOGW(TAG, "MAX17048 not responding on 0x%02X (battery may be disconnected)", MAX17048_ADDR);
     }
@@ -171,6 +206,7 @@ const char *battery_monitor_state_str(battery_charge_state_t state)
         case BATTERY_STATE_DISCHARGING: return "discharging";
         case BATTERY_STATE_FULL:        return "full";
         case BATTERY_STATE_IDLE:        return "idle";
+        case BATTERY_STATE_USB_POWER:   return "usb_power";
         default:                        return "unavailable";
     }
 }

@@ -31,7 +31,7 @@ static status_led_info_t s_info = {
     .state = STATUS_LED_DISCONNECTED,
     .r = 255,
     .g = 0,
-    .b = 0,
+    .b = 160,
 };
 
 static uint8_t s_manual_r = 0, s_manual_g = 180, s_manual_b = 255;
@@ -72,7 +72,7 @@ static void state_base_color(status_led_state_t st, uint8_t *r, uint8_t *g, uint
 {
     switch (st) {
         case STATUS_LED_4G_AND_GPS:
-            *r = 0;   *g = 255; *b = 64;  *period_sec = 3.2f; /* Smooth green breathe */
+            *r = 0;   *g = 255; *b = 0;   *period_sec = 3.2f; /* Smooth green breathe */
             break;
         case STATUS_LED_4G_NO_GPS:
             *r = 0;   *g = 110; *b = 255; *period_sec = 2.8f; /* Smooth blue breathe */
@@ -81,14 +81,14 @@ static void state_base_color(status_led_state_t st, uint8_t *r, uint8_t *g, uint
             *r = 255; *g = 140; *b = 0;   *period_sec = 1.4f; /* Medium amber pulse */
             break;
         case STATUS_LED_ERROR:
-            *r = 255; *g = 0;   *b = 20;  *period_sec = 0.8f; /* Fast red pulse */
+            *r = 255; *g = 0;   *b = 0;   *period_sec = 0.8f; /* Fast red pulse */
             break;
         case STATUS_LED_MANUAL:
             *r = s_manual_r; *g = s_manual_g; *b = s_manual_b; *period_sec = 3.0f;
             break;
         case STATUS_LED_DISCONNECTED:
         default:
-            *r = 255; *g = 24;  *b = 24;  *period_sec = 1.8f; /* Red pulse */
+            *r = 255; *g = 0;   *b = 160; *period_sec = 1.8f; /* Magenta pulse */
             break;
     }
 }

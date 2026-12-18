@@ -143,8 +143,9 @@
             <div class="stat-value" id="ov-bat-pct">--%</div>
             <div class="bar-wrap"><div class="bar-fill ok" id="ov-bat-bar" style="width:0%"></div></div>
             <div class="kv-list" style="margin-top:10px;">
-              <div class="kv-row"><span class="kv-k">Cell Voltage</span><span class="kv-v" id="ov-bat-v">-- V</span></div>
+              <div class="kv-row"><span class="kv-k">Rail / Cell Voltage</span><span class="kv-v" id="ov-bat-v">-- V</span></div>
               <div class="kv-row"><span class="kv-k">Charge / Discharge Rate</span><span class="kv-v" id="ov-bat-rate">-- %/hr</span></div>
+              <div class="kv-row"><span class="kv-k">Gauge IC / Status</span><span class="kv-v" id="ov-bat-ic">--</span></div>
               <div class="kv-row"><span class="kv-k">JSON Endpoint</span><span class="kv-v" style="font-family:monospace;">GET /api/battery</span></div>
             </div>
           </div>
@@ -173,7 +174,7 @@
             <div class="row-inline">
               <button class="btn btn-primary btn-sm" id="btn-led-apply">Apply LED</button>
               <button class="btn btn-secondary btn-sm" id="btn-led-flash">Test Flash</button>
-              <span class="card-sub">Auto: Red=Down, Amber=Dial, Blue=4G, Green=4G+GPS</span>
+              <span class="card-sub">Auto: Magenta=Down, Amber=Dial, Blue=4G, Green=4G+GPS, Red=Error</span>
             </div>
           </div>
         </div>
@@ -266,14 +267,14 @@
 
           <div class="card">
             <div class="card-header">
-              <div class="card-title">Data Usage &amp; Routing (LwIP)</div>
+              <div class="card-title">Data Usage &amp; Routing</div>
             </div>
             <div class="kv-list">
               <div class="kv-row"><span class="kv-k">Default Route Netif</span><span class="kv-v" id="net-def-netif">--</span></div>
               <div class="kv-row"><span class="kv-k">SoftAP NAPT</span><span class="kv-v" id="net-ap-napt">--</span></div>
               <div class="kv-row"><span class="kv-k">IP Forwarded / Err / Drop</span><span class="kv-v" id="net-ip-fw">--</span></div>
-              <div class="kv-row"><span class="kv-k">RX Packets</span><span class="kv-v" id="net-rx-pkts">--</span></div>
-              <div class="kv-row"><span class="kv-k">TX Packets</span><span class="kv-v" id="net-tx-pkts">--</span></div>
+              <div class="kv-row"><span class="kv-k">RNDIS RX</span><span class="kv-v" id="net-rx-pkts">--</span></div>
+              <div class="kv-row"><span class="kv-k">RNDIS TX</span><span class="kv-v" id="net-tx-pkts">--</span></div>
             </div>
           </div>
         </div>
@@ -334,9 +335,17 @@
           <div class="card">
             <div class="card-header">
               <div class="card-title">Modem Control</div>
+              <span id="modem-cfun-badge" class="badge badge-info">CFUN: --</span>
             </div>
-            <p class="card-sub" style="margin-bottom:14px;">
-              Use Soft Reset (AT+CFUN=1,1) to restart the cellular radio stack, or Hard Power Cycle (GPIO33 VVBAT MOSFET) for full recovery. RNDIS will automatically reconnect afterward.
+            <p class="card-sub" style="margin-bottom:10px;">
+              <strong>Radio Mode:</strong> Flight Mode (<code>AT+CFUN=4</code>) disables cellular RF and disconnects RNDIS while keeping GNSS active. Normal Operation (<code>AT+CFUN=1</code>) re-enables cellular RF and RNDIS.
+            </p>
+            <div class="row-inline" style="margin-bottom:14px;">
+              <button class="btn btn-secondary" id="btn-modem-flight-on">Flight Mode (AT+CFUN=4)</button>
+              <button class="btn btn-primary" id="btn-modem-flight-off">Normal Mode (AT+CFUN=1)</button>
+            </div>
+            <p class="card-sub" style="margin-bottom:10px;">
+              <strong>Recovery:</strong> Use Soft Reset (<code>AT+CFUN=1,1</code>) to restart the radio stack, or Hard Power Cycle (GPIO33 VVBAT MOSFET) for full recovery.
             </p>
             <div class="row-inline">
               <button class="btn btn-secondary" id="btn-modem-soft-reset">Soft Reset (AT+CFUN=1,1)</button>
@@ -375,6 +384,7 @@
             <button class="chip" data-cmd="AT+CNSMOD?">AT+CNSMOD?</button>
             <button class="chip" data-cmd="AT+CGDCONT?">AT+CGDCONT?</button>
             <button class="chip" data-cmd="AT+CPIN?">AT+CPIN?</button>
+            <button class="chip" data-cmd="AT+CFUN?">AT+CFUN?</button>
             <button class="chip" data-cmd="AT+CGPSINFO">AT+CGPSINFO</button>
             <button class="chip" data-cmd="AT+CPMS?">AT+CPMS?</button>
           </div>
@@ -578,7 +588,6 @@
                 <div class="field">
                   <label for="set-auth">Security Mode</label>
                   <select id="set-auth">
-                    <option value="WPA_WPA2_PSK">WPA/WPA2-PSK</option>
                     <option value="WPA2_PSK">WPA2-PSK</option>
                     <option value="OPEN">Open (No Password)</option>
                   </select>
@@ -777,12 +786,9 @@
               <span id="st-phase-badge" class="badge badge-info">IDLE</span>
             </div>
             <div class="kv-list">
-              <div class="kv-row"><span class="kv-k">Completed Wake Cycles</span><span class="kv-v" id="st-wakes">0 / 2</span></div>
+              <div class="kv-row"><span class="kv-k">Wake Cycles</span><span class="kv-v" id="st-wakes">0</span></div>
               <div class="kv-row"><span class="kv-k">Last Boot Cause</span><span class="kv-v" id="st-cause">--</span></div>
-              <div class="kv-row"><span class="kv-k">GPS Fix Acquired (Phase 1)</span><span class="kv-v" id="st-gps">No</span></div>
-              <div class="kv-row"><span class="kv-k">Wi-Fi Idle Auto-Off Triggered</span><span class="kv-v" id="st-wifi-off">No</span></div>
-              <div class="kv-row"><span class="kv-k">Wi-Fi Idle Countdown</span><span class="kv-v" id="st-wifi-idle">0 / 120 s</span></div>
-              <div class="kv-row"><span class="kv-k">Connected Wi-Fi Clients</span><span class="kv-v" id="st-clients">0</span></div>
+              <div class="kv-row"><span class="kv-k">Auto-Sleep Triggered</span><span class="kv-v" id="st-wifi-off">No</span></div>
             </div>
             <div class="field" style="margin-top:14px;">
               <label for="st-sleep-mode">Parked Sleep Mode</label>
@@ -791,7 +797,7 @@
                 <option value="deep_off">Deep Sleep &mdash; LED Off (lowest power, ~20 &micro;A ESP32-S3)</option>
               </select>
             </div>
-            <p class="card-sub" id="st-note" style="margin-top:12px;">Ready to start 2-cycle sleep &amp; MPU wake test.</p>
+            <p class="card-sub" id="st-note" style="margin-top:12px;">Ready: enters sleep (GPIO33 OFF), wakes on motion, sleeps again after 40s idle.</p>
             <div class="row-inline" style="margin-top:14px;">
               <button class="btn btn-primary" id="btn-st-start">Start Sleep &amp; Wake-Up Test</button>
               <button class="btn btn-secondary" id="btn-st-reset">Reset Test</button>
@@ -803,15 +809,14 @@
               <div class="card-title">How the Sleep &amp; Wake-Up Test Works</div>
             </div>
             <div style="font-size:0.88rem;line-height:1.55;color:var(--text);">
-              <p style="margin-top:0;">This 2-cycle test verifies the ESP32-S3's lowest-power deep sleep, MPU-6050 hardware motion interrupt wakeup, GNSS-triggered logging, and Wi-Fi radio auto-shutdown:</p>
+              <p style="margin-top:0;">Simulates a typical parked-car sleep &amp; movement wake cycle:</p>
               <ol style="padding-left:18px;margin:8px 0;">
-                <li><strong>Phase 1 — Deep Sleep #1:</strong> Clicking <em>Start</em> stops the Wi-Fi radio, switches the MPU-6050 into Low-Power Cycle Mode (5 Hz High-Pass Filter, latched active-LOW interrupt on <code>GPIO21</code>), drives <code>GPIO33</code> LOW (toggling the modem VVBAT MOSFET), and enters ESP32-S3 deep sleep (~10–25 &micro;A on the S3).</li>
-                <li><strong>Wake #1 &amp; GPS Logging:</strong> Move or bump the MPU-6050 to pull <code>GPIO21</code> LOW. The ESP32-S3 wakes immediately via RTC EXT0, skips gyro re-calibration (reusing RTC RAM offsets), and starts logging trip data to LittleFS as soon as GNSS acquires a fix.</li>
-                <li><strong>2-Minute Wi-Fi Auto-Off &amp; Deep Sleep #2:</strong> While no client is connected to the SoftAP for <strong>120 seconds</strong>, the ESP32-S3 shuts down its Wi-Fi radio (the HTTP server blocks passively in <code>select()</code> using ~0% CPU), finalizes the test trip, and enters deep sleep a second time.</li>
-                <li><strong>Wake #2 — Test Complete:</strong> Move the MPU-6050 again to wake the S3 a second time. Wi-Fi comes back up normally and this page reports <strong>COMPLETED (2 / 2)</strong>.</li>
+                <li><strong>Enter Sleep (GPIO33 OFF):</strong> Clicking <em>Start</em> stops Wi-Fi, arms the MPU-6050 Wake-on-Motion interrupt on <code>GPIO21</code>, drives <code>GPIO33</code> LOW to cut SIM7670G VVBAT power, and puts the ESP32-S3 into sleep.</li>
+                <li><strong>Wake on Movement:</strong> Moving or bumping the MPU-6050 wakes the ESP32-S3, which brings up Wi-Fi and powers on the 4G radio + GPS via <code>GPIO33</code>.</li>
+                <li><strong>40-Second Idle &rarr; Back to Sleep:</strong> While awake, any MPU-6050 movement <em>or</em> connected Wi-Fi client resets the <strong>40-second</strong> timer. After 40 seconds with no movement and no Wi-Fi client, it cuts <code>GPIO33</code> and returns to the same sleep state, ready to wake again on the next movement.</li>
               </ol>
               <p class="card-sub" style="margin-bottom:0;">
-                Note: While the onboard <code>4G</code> DIP switch is set to ON (without an 18650 battery), the SIM7670G stays powered even when <code>GPIO33</code> toggles LOW; the ESP32-S3 itself still drops into full deep sleep.
+                Connect over Wi-Fi while awake and click <em>Reset Test</em> to exit the loop. Note: if the onboard <code>4G</code> DIP switch is ON (bypassing the MOSFET), the SIM7670G stays powered when <code>GPIO33</code> goes LOW.
               </p>
             </div>
           </div>

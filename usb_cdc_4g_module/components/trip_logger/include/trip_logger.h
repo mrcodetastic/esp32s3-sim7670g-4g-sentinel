@@ -43,10 +43,8 @@ typedef struct {
 
 typedef enum {
     SLEEP_TEST_IDLE = 0,
-    SLEEP_TEST_PHASE1_SLEEPING = 1,
-    SLEEP_TEST_PHASE1_AWAKE_LOGGING = 2,
-    SLEEP_TEST_PHASE2_SLEEPING = 3,
-    SLEEP_TEST_COMPLETED = 4,
+    SLEEP_TEST_SLEEPING = 1,
+    SLEEP_TEST_AWAKE = 2,
 } sleep_test_phase_t;
 
 typedef struct {
@@ -55,8 +53,8 @@ typedef struct {
     bool woken_by_mpu;
     bool gps_fix_acquired;
     bool wifi_off_triggered;
-    uint32_t wifi_idle_sec;
-    uint32_t wifi_idle_timeout_sec;
+    uint32_t wifi_idle_sec;         /* Seconds with no movement AND no Wi-Fi clients */
+    uint32_t wifi_idle_timeout_sec; /* 40s timeout before returning to sleep */
     int ap_clients_connected;
     bool light_sleep_pulse;
     char status_note[96];
@@ -147,7 +145,8 @@ esp_err_t trip_logger_clear_queue(void);
 const char *trip_logger_state_str(trip_state_t state);
 
 /**
- * @brief Start the 2-cycle Deep Sleep & MPU Wake-Up test (enters deep sleep immediately after brief HTTP flush).
+ * @brief Start the Deep Sleep & MPU Wake-Up test (enters sleep with GPIO33 LOW; wakes on motion,
+ *        starts radio + GPS, and returns to sleep after 40s with no motion and no Wi-Fi clients).
  */
 esp_err_t trip_logger_sleep_test_start(void);
 

@@ -39,7 +39,7 @@ extern "C" {
     .channel = CONFIG_ESP_WIFI_AP_CHANNEL,         \
     .max_connection = CONFIG_MODEM_WIFI_MAX_STA,   \
     .ssid_hidden = 0,                              \
-    .authmode = WIFI_AUTH_WPA_WPA2_PSK,            \
+    .authmode = WIFI_AUTH_WPA2_PSK,                \
     .bandwidth = MODEM_WIFI_BANDWIFTH,             \
 }
 

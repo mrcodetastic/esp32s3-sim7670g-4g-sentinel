@@ -136,9 +136,11 @@
     document.getElementById('ov-reset').textContent = 'Reset: ' + d.reset_reason;
 
     const c = d.connection;
-    document.getElementById('ov-ppp-state').textContent = c.ppp_state.toUpperCase();
-    document.getElementById('ov-ppp-ip').textContent = 'IP: ' + (c.ppp_ip || 'Not assigned');
-    setBadge(document.getElementById('top-ppp-badge'), 'RNDIS: ' + c.ppp_state, pppBadgeClass(c.ppp_state));
+    document.getElementById('ov-ppp-state').textContent = c.flight_mode ? 'FLIGHT MODE' : c.ppp_state.toUpperCase();
+    document.getElementById('ov-ppp-ip').textContent = c.flight_mode ? 'RF off (GNSS active)' : ('IP: ' + (c.ppp_ip || 'Not assigned'));
+    setBadge(document.getElementById('top-ppp-badge'),
+      c.flight_mode ? 'RNDIS: flight mode' : ('RNDIS: ' + c.ppp_state),
+      c.flight_mode ? 'badge-warn' : pppBadgeClass(c.ppp_state));
     document.getElementById('top-sig').textContent = c.rssi_dbm ? `${c.rssi_dbm} dBm (${c.signal_pct}%)` : '-- dBm';
 
     document.getElementById('ov-chip').textContent = `${d.chip_model} rev ${d.revision} (${d.cores} cores)`;
@@ -158,19 +160,37 @@
 
     /* Battery (MAX17048) */
     const b = d.battery;
+    const batIcEl = document.getElementById('ov-bat-ic');
     if (b && b.present) {
-      const pct = Math.round(b.percent);
-      const arrow = b.state === 'charging' ? ' ↑' : b.state === 'discharging' ? ' ↓' : '';
-      const bCls = b.state === 'charging' || b.state === 'full' ? 'badge-ok' : (pct > 25 ? 'badge-info' : 'badge-err');
-      setBadge(document.getElementById('top-bat-badge'), `BAT: ${pct}%${arrow}`, bCls);
-      setBadge(document.getElementById('ov-bat-badge'), b.state, bCls);
-      document.getElementById('ov-bat-pct').textContent = `${b.percent.toFixed(1)}%`;
       const bBar = document.getElementById('ov-bat-bar');
-      bBar.style.width = `${Math.min(100, Math.max(0, b.percent))}%`;
-      bBar.className = 'bar-fill ' + (pct > 40 ? 'ok' : pct > 20 ? 'warn' : 'err');
-      document.getElementById('ov-bat-v').textContent = `${b.voltage_v.toFixed(3)} V`;
-      const sign = b.crate_pct_per_hr > 0 ? '+' : '';
-      document.getElementById('ov-bat-rate').textContent = `${sign}${b.crate_pct_per_hr.toFixed(2)} %/hr`;
+      if (b.state === 'usb_power' || b.usb_power) {
+        setBadge(document.getElementById('top-bat-badge'), 'USB PWR', 'badge-info');
+        setBadge(document.getElementById('ov-bat-badge'), 'USB Power', 'badge-info');
+        document.getElementById('ov-bat-pct').textContent = 'USB Power';
+        bBar.style.width = '100%';
+        bBar.className = 'bar-fill ok';
+        document.getElementById('ov-bat-v').textContent = `${b.voltage_v.toFixed(3)} V (USB rail)`;
+        document.getElementById('ov-bat-rate').textContent = 'N/A (18650 isolated on USB)';
+      } else {
+        const pct = Math.round(b.percent);
+        const arrow = b.state === 'charging' ? ' ↑' : b.state === 'discharging' ? ' ↓' : '';
+        const bCls = b.state === 'charging' || b.state === 'full' ? 'badge-ok' : (pct > 25 ? 'badge-info' : 'badge-err');
+        setBadge(document.getElementById('top-bat-badge'), `BAT: ${pct}%${arrow}`, bCls);
+        setBadge(document.getElementById('ov-bat-badge'), b.state, bCls);
+        document.getElementById('ov-bat-pct').textContent = `${b.percent.toFixed(1)}%`;
+        bBar.style.width = `${Math.min(100, Math.max(0, b.percent))}%`;
+        bBar.className = 'bar-fill ' + (pct > 40 ? 'ok' : pct > 20 ? 'warn' : 'err');
+        document.getElementById('ov-bat-v').textContent = `${b.voltage_v.toFixed(3)} V`;
+        const sign = b.crate_pct_per_hr > 0 ? '+' : '';
+        document.getElementById('ov-bat-rate').textContent = `${sign}${b.crate_pct_per_hr.toFixed(2)} %/hr`;
+      }
+      if (batIcEl) {
+        const verHex = typeof b.ic_version === 'number' ? `v0x${b.ic_version.toString(16).padStart(4, '0')}` : '--';
+        const notes = [];
+        if (b.hibernating) notes.push('Hibernating');
+        if (b.status_flags) notes.push(`flags=0x${b.status_flags.toString(16).padStart(2, '0')}`);
+        batIcEl.textContent = notes.length ? `${verHex} (${notes.join(', ')})` : `${verHex} (OK)`;
+      }
     } else {
       setBadge(document.getElementById('top-bat-badge'), 'BAT: N/A', 'badge-warn');
       setBadge(document.getElementById('ov-bat-badge'), 'Not detected', 'badge-warn');
@@ -178,6 +198,7 @@
       document.getElementById('ov-bat-bar').style.width = '0%';
       document.getElementById('ov-bat-v').textContent = '-- V';
       document.getElementById('ov-bat-rate').textContent = '-- %/hr';
+      if (batIcEl) batIcEl.textContent = '--';
     }
 
     /* Status LED (WS2812B) */
@@ -187,15 +208,13 @@
       sw.style.background = led.enabled ? led.color_hex : '#334155';
       sw.style.boxShadow = led.enabled ? `0 0 10px ${led.color_hex}` : 'none';
       setBadge(document.getElementById('ov-led-state'), led.enabled ? led.state.replace(/_/g, ' ') : 'OFF', led.enabled ? 'badge-info' : 'badge-warn');
-      if (document.activeElement !== document.getElementById('led-bright')) {
+      if (!ledFormDirty) {
         document.getElementById('led-bright').value = led.brightness;
         document.getElementById('led-bright-val').textContent = led.brightness;
-      }
-      if (document.activeElement !== document.getElementById('led-color')) {
         document.getElementById('led-color').value = led.color_hex;
+        document.getElementById('led-enable').checked = !!led.enabled;
+        document.getElementById('led-manual').checked = !!led.manual_override;
       }
-      document.getElementById('led-enable').checked = !!led.enabled;
-      document.getElementById('led-manual').checked = !!led.manual_override;
     }
 
     /* MPU-6050 IMU */
@@ -228,7 +247,7 @@
     const isTracker = mode === 'car_tracker';
     setBadge(document.getElementById('ov-mode-badge'), isTracker ? 'Car Tracker' : 'WiFi Access Point', isTracker ? 'badge-ok' : 'badge-info');
     document.getElementById('ov-mode-desc').textContent = isTracker
-      ? 'Car Tracker: wakes on MPU-6050 movement, logs GPS + IMU trips, uploads on trip end, turns off idle Wi-Fi (2 min), and enters parked sleep.'
+      ? 'Car Tracker: wakes on MPU-6050 movement, turns off idle Wi-Fi (2 min) and puts 4G in Flight Mode once GPS locks, wakes 4G on trip end to upload, then enters parked sleep.'
       : 'WiFi Access Point: always-on 4G Wi-Fi router; automatic GPS trip logging, server uploads, and auto-sleep are disabled.';
   }
 
@@ -347,9 +366,15 @@
     }
   });
 
+  let ledFormDirty = false;
   document.getElementById('led-bright').addEventListener('input', (e) => {
+    ledFormDirty = true;
     document.getElementById('led-bright-val').textContent = e.target.value;
   });
+  document.getElementById('led-color').addEventListener('input', () => { ledFormDirty = true; });
+  document.getElementById('led-color').addEventListener('change', () => { ledFormDirty = true; });
+  document.getElementById('led-enable').addEventListener('change', () => { ledFormDirty = true; });
+  document.getElementById('led-manual').addEventListener('change', () => { ledFormDirty = true; });
 
   document.getElementById('btn-led-apply').addEventListener('click', async () => {
     const body = {
@@ -359,6 +384,7 @@
       color_hex: document.getElementById('led-color').value,
     };
     await api('/api/led', { method: 'POST', body });
+    ledFormDirty = false;
     showToast('WS2812B LED settings updated');
     loadOverview();
   });
@@ -376,8 +402,12 @@
   /* -------------------- 2. Network Statistics -------------------- */
   async function loadNetwork() {
     const d = await api('/api/network');
-    setBadge(document.getElementById('net-ppp-badge'), d.ppp_state, pppBadgeClass(d.ppp_state));
-    setBadge(document.getElementById('top-ppp-badge'), 'RNDIS: ' + d.ppp_state, pppBadgeClass(d.ppp_state));
+    setBadge(document.getElementById('net-ppp-badge'),
+      d.flight_mode ? 'flight mode' : d.ppp_state,
+      d.flight_mode ? 'badge-warn' : pppBadgeClass(d.ppp_state));
+    setBadge(document.getElementById('top-ppp-badge'),
+      d.flight_mode ? 'RNDIS: flight mode' : ('RNDIS: ' + d.ppp_state),
+      d.flight_mode ? 'badge-warn' : pppBadgeClass(d.ppp_state));
 
     document.getElementById('net-uptime').textContent = d.ppp_state === 'connected' ? fmtUptime(d.ppp_uptime_sec) : '--';
     document.getElementById('net-ip').textContent = d.ip || '--';
@@ -412,8 +442,8 @@
     document.getElementById('net-def-netif').textContent = rt.default_netif || '--';
     document.getElementById('net-ap-napt').textContent = rt.ap_napt ? 'Enabled' : 'Disabled';
     document.getElementById('net-ip-fw').textContent = `${rt.ip_fw ?? 0} / ${rt.ip_rterr ?? 0} / ${rt.ip_drop ?? 0}`;
-    document.getElementById('net-rx-pkts').textContent = t.rx_packets.toLocaleString();
-    document.getElementById('net-tx-pkts').textContent = t.tx_packets.toLocaleString();
+    document.getElementById('net-rx-pkts').textContent = `${fmtBytes(t.rx_bytes)} (${(t.rx_packets || 0).toLocaleString()} pkts)`;
+    document.getElementById('net-tx-pkts').textContent = `${fmtBytes(t.tx_bytes)} (${(t.tx_packets || 0).toLocaleString()} pkts)`;
 
     renderClientsTable('net-clients-body', 'net-client-count', d.clients || []);
   }
@@ -457,9 +487,23 @@
     setBadge(document.getElementById('modem-uart-badge'),
       d.uart_ready ? `UART${d.uart_port} READY` : `UART${d.uart_port} SYNCING`,
       d.uart_ready ? 'badge-ok' : 'badge-warn');
+    const cfunBadge = document.getElementById('modem-cfun-badge');
+    if (cfunBadge) {
+      if (d.flight_mode) {
+        setBadge(cfunBadge, 'Flight Mode (CFUN=4)', 'badge-warn');
+      } else if (d.cfun_mode === 1) {
+        setBadge(cfunBadge, 'Normal (CFUN=1)', 'badge-ok');
+      } else if (typeof d.cfun_mode === 'number' && d.cfun_mode >= 0) {
+        setBadge(cfunBadge, `CFUN=${d.cfun_mode}`, 'badge-info');
+      } else {
+        setBadge(cfunBadge, 'CFUN: --', 'badge-info');
+      }
+    }
     document.getElementById('modem-uart-banner').textContent =
       `Dedicated UART${d.uart_port} (TX=GPIO${d.uart_tx_gpio}, RX=GPIO${d.uart_rx_gpio}, ${d.uart_baud} baud) — ` +
-      `AT commands execute independently while USB RNDIS (${d.ppp_state.toUpperCase()}) stays uninterrupted.`;
+      (d.flight_mode
+        ? 'Modem is in Flight Mode (AT+CFUN=4): cellular RF & RNDIS off, GNSS remains active.'
+        : `AT commands execute independently while USB RNDIS (${d.ppp_state.toUpperCase()}) stays uninterrupted.`);
   }
 
   async function sendAT(cmd) {
@@ -509,15 +553,42 @@
   document.getElementById('btn-at-clear').addEventListener('click', () => {
     document.getElementById('at-terminal').textContent = '';
   });
+  document.getElementById('btn-modem-flight-on').addEventListener('click', async () => {
+    if (!confirm('Put the modem into Flight Mode (AT+CFUN=4)? Cellular RF and RNDIS will disconnect, while GNSS stays active.')) return;
+    const btn = document.getElementById('btn-modem-flight-on');
+    btn.disabled = true;
+    try {
+      const r = await api('/api/modem/flight_mode', { method: 'POST', body: { enable: true } });
+      showToast(r.message || (r.ok ? 'Flight mode enabled' : 'Failed to enable flight mode'), !r.ok);
+      loadModemInfo();
+    } catch (e) {
+      showToast('Flight mode request failed: ' + e.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById('btn-modem-flight-off').addEventListener('click', async () => {
+    const btn = document.getElementById('btn-modem-flight-off');
+    btn.disabled = true;
+    try {
+      const r = await api('/api/modem/flight_mode', { method: 'POST', body: { enable: false } });
+      showToast(r.message || (r.ok ? 'Normal mode enabled' : 'Failed to enable normal mode'), !r.ok);
+      loadModemInfo();
+    } catch (e) {
+      showToast('Normal mode request failed: ' + e.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
   document.getElementById('btn-modem-soft-reset').addEventListener('click', async () => {
     if (!confirm('Issue AT+CFUN=1,1 soft reset to the 4G modem?')) return;
-    await api('/api/modem/reset', { method: 'POST', body: { hard: false } });
-    showToast('Soft reset sent to modem');
+    const r = await api('/api/modem/reset', { method: 'POST', body: { hard: false } });
+    showToast(r.message || (r.ok ? 'Soft reset scheduled' : 'Reset already in progress'), !r.ok);
   });
   document.getElementById('btn-modem-hard-reset').addEventListener('click', async () => {
     if (!confirm('Power-cycle the 4G modem via GPIO33 VVBAT MOSFET?')) return;
-    await api('/api/modem/reset', { method: 'POST', body: { hard: true } });
-    showToast('Hardware power cycle triggered');
+    const r = await api('/api/modem/reset', { method: 'POST', body: { hard: true } });
+    showToast(r.message || (r.ok ? 'Hardware power cycle scheduled' : 'Reset already in progress'), !r.ok);
   });
   document.getElementById('btn-modem-clear-apn').addEventListener('click', async () => {
     if (!confirm('Flush stored CID 1 APN (AT+CFUN=0 -> AT+CGDCONT=1,"IP","" -> AT+CFUN=1) and reconnect RNDIS?')) return;
@@ -1151,20 +1222,15 @@
     const badge = document.getElementById('st-phase-badge');
     const phaseMap = {
       idle: ['IDLE', 'badge-info'],
-      phase1_sleeping: ['SLEEPING #1', 'badge-warn'],
-      phase1_awake: ['WAKE #1 (LOGGING)', 'badge-ok'],
-      phase2_sleeping: ['SLEEPING #2', 'badge-warn'],
-      completed: ['COMPLETED', 'badge-ok'],
+      sleeping: ['SLEEPING', 'badge-warn'],
+      awake: ['AWAKE (ACTIVE)', 'badge-ok'],
     };
     const [lbl, cls] = phaseMap[d.phase] || [String(d.phase || '--').toUpperCase(), 'badge-info'];
     setBadge(badge, lbl, cls);
 
-    document.getElementById('st-wakes').textContent = `${d.wake_count || 0} / 2`;
+    document.getElementById('st-wakes').textContent = String(d.wake_count || 0);
     document.getElementById('st-cause').textContent = d.woken_by_mpu ? 'MPU-6050 EXT0 (GPIO21)' : 'Power-on / Reset';
-    document.getElementById('st-gps').textContent = d.gps_fix_acquired ? 'Yes' : 'No';
     document.getElementById('st-wifi-off').textContent = d.wifi_off_triggered ? 'Yes' : 'No';
-    document.getElementById('st-wifi-idle').textContent = `${d.wifi_idle_sec || 0} / ${d.wifi_idle_timeout_sec || 120} s`;
-    document.getElementById('st-clients').textContent = d.ap_clients_connected ?? 0;
     document.getElementById('st-sleep-mode').value = d.light_sleep_pulse ? 'light_pulse' : 'deep_off';
     document.getElementById('st-note').textContent = d.status_note || '';
   }

@@ -206,24 +206,13 @@ static const char *reset_reason_str(esp_reset_reason_t r)
 
 static const char *authmode_to_str(wifi_auth_mode_t m)
 {
-    switch (m) {
-    case WIFI_AUTH_OPEN:         return "OPEN";
-    case WIFI_AUTH_WEP:          return "WEP";
-    case WIFI_AUTH_WPA_PSK:      return "WPA_PSK";
-    case WIFI_AUTH_WPA2_PSK:     return "WPA2_PSK";
-    case WIFI_AUTH_WPA_WPA2_PSK: return "WPA_WPA2_PSK";
-    default:                     return "WPA_WPA2_PSK";
-    }
+    return (m == WIFI_AUTH_OPEN) ? "OPEN" : "WPA2_PSK";
 }
 
 static wifi_auth_mode_t str_to_authmode(const char *s)
 {
-    if (!s) return WIFI_AUTH_WPA_WPA2_PSK;
-    if (strcmp(s, "OPEN") == 0) return WIFI_AUTH_OPEN;
-    if (strcmp(s, "WEP") == 0) return WIFI_AUTH_WEP;
-    if (strcmp(s, "WPA_PSK") == 0) return WIFI_AUTH_WPA_PSK;
-    if (strcmp(s, "WPA2_PSK") == 0) return WIFI_AUTH_WPA2_PSK;
-    return WIFI_AUTH_WPA_WPA2_PSK;
+    if (s && strcmp(s, "OPEN") == 0) return WIFI_AUTH_OPEN;
+    return WIFI_AUTH_WPA2_PSK;
 }
 
 /* --------------------------------------------------------------------------
@@ -425,10 +414,14 @@ static void wifi_sta_event_handler(void *arg, esp_event_base_t event_base, int32
 static void populate_battery_json(cJSON *obj, const battery_status_t *bat)
 {
     cJSON_AddBoolToObject(obj, "present", bat->present);
+    cJSON_AddBoolToObject(obj, "usb_power", bat->usb_power);
     cJSON_AddNumberToObject(obj, "voltage_v", bat->voltage_v);
     cJSON_AddNumberToObject(obj, "percent", bat->percent);
     cJSON_AddNumberToObject(obj, "crate_pct_per_hr", bat->crate_pct_per_hr);
     cJSON_AddStringToObject(obj, "state", battery_monitor_state_str(bat->state));
+    cJSON_AddNumberToObject(obj, "ic_version", bat->ic_version);
+    cJSON_AddNumberToObject(obj, "status_flags", bat->status_flags);
+    cJSON_AddBoolToObject(obj, "hibernating", bat->hibernating);
     cJSON_AddNumberToObject(obj, "last_read_uptime_sec", bat->last_read_uptime_sec);
 }
 
@@ -648,6 +641,8 @@ static esp_err_t api_system_get_handler(httpd_req_t *req)
     cJSON_AddStringToObject(conn, "operator", mstat.operator_name);
     cJSON_AddNumberToObject(conn, "signal_pct", mstat.signal_pct);
     cJSON_AddNumberToObject(conn, "rssi_dbm", mstat.rssi_dbm);
+    cJSON_AddBoolToObject(conn, "flight_mode", mstat.flight_mode);
+    cJSON_AddNumberToObject(conn, "cfun_mode", mstat.cfun_mode);
 
     /* Wi-Fi AP summary & connected clients */
     cJSON *wifi = cJSON_AddObjectToObject(root, "wifi");
@@ -868,6 +863,8 @@ static esp_err_t api_network_get_handler(httpd_req_t *req)
     cJSON_AddStringToObject(root, "ppp_state", modem_manager_ppp_state_str(st.ppp_state));
     cJSON_AddBoolToObject(root, "usb_connected", st.usb_connected);
     cJSON_AddBoolToObject(root, "uart_ready", st.uart_ready);
+    cJSON_AddBoolToObject(root, "flight_mode", st.flight_mode);
+    cJSON_AddNumberToObject(root, "cfun_mode", st.cfun_mode);
     cJSON_AddStringToObject(root, "ip", st.ip);
     cJSON_AddStringToObject(root, "netmask", st.netmask);
     cJSON_AddStringToObject(root, "gateway", st.gateway);
@@ -988,6 +985,8 @@ static esp_err_t api_modem_info_get_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "uart_baud", CONFIG_MODEM_UART_BAUD_RATE);
     cJSON_AddBoolToObject(root, "uart_ready", st.uart_ready);
     cJSON_AddStringToObject(root, "ppp_state", modem_manager_ppp_state_str(st.ppp_state));
+    cJSON_AddBoolToObject(root, "flight_mode", st.flight_mode);
+    cJSON_AddNumberToObject(root, "cfun_mode", st.cfun_mode);
     cJSON_AddStringToObject(root, "manufacturer", st.manufacturer);
     cJSON_AddStringToObject(root, "model", st.model);
     cJSON_AddStringToObject(root, "revision", st.revision);
@@ -1157,10 +1156,15 @@ static esp_err_t api_modem_reset_post_handler(httpd_req_t *req)
         cJSON_Delete(body);
     }
 
-    modem_manager_reset_modem(hard);
+    esp_err_t err = modem_manager_reset_modem(hard);
     cJSON *root = cJSON_CreateObject();
-    cJSON_AddBoolToObject(root, "ok", true);
-    cJSON_AddStringToObject(root, "message", hard ? "Modem power-cycled" : "Modem soft reset issued");
+    if (err != ESP_OK) {
+        cJSON_AddBoolToObject(root, "ok", false);
+        cJSON_AddStringToObject(root, "message", "Modem reset already in progress or modem still booting — please wait");
+    } else {
+        cJSON_AddBoolToObject(root, "ok", true);
+        cJSON_AddStringToObject(root, "message", hard ? "Modem hardware power-cycle scheduled" : "Modem soft reset scheduled");
+    }
     return send_json_response(req, root);
 }
 
@@ -1174,6 +1178,47 @@ static esp_err_t api_modem_clear_apn_post_handler(httpd_req_t *req)
     cJSON_AddStringToObject(root, "message",
                             err == ESP_OK ? "Stored CID 1 APN flushed (AT+CFUN=0 -> AT+CGDCONT=1,\"IP\",\"\" -> AT+CFUN=1)"
                                           : "Failed to clear stored APN over UART1");
+    return send_json_response(req, root);
+}
+
+/* POST /api/modem/flight_mode */
+static esp_err_t api_modem_flight_mode_post_handler(httpd_req_t *req)
+{
+    if (check_basic_auth(req) != ESP_OK) return ESP_OK;
+
+    cJSON *body = read_json_body(req);
+    if (!body) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
+
+    cJSON *en_j = cJSON_GetObjectItem(body, "enable");
+    if (!cJSON_IsBool(en_j)) {
+        cJSON_Delete(body);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing boolean 'enable'");
+        return ESP_FAIL;
+    }
+    bool enable = cJSON_IsTrue(en_j);
+    cJSON_Delete(body);
+
+    esp_err_t err = modem_manager_set_flight_mode(enable);
+
+    modem_status_t st = {0};
+    modem_manager_get_status(&st);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", err == ESP_OK);
+    cJSON_AddBoolToObject(root, "flight_mode", st.flight_mode);
+    cJSON_AddNumberToObject(root, "cfun_mode", st.cfun_mode);
+    if (err == ESP_OK) {
+        cJSON_AddStringToObject(root, "message",
+                                enable ? "Flight mode enabled (AT+CFUN=4) — cellular RF & RNDIS off, GNSS remains active"
+                                       : "Normal operation enabled (AT+CFUN=1) — cellular RF & RNDIS reconnecting");
+    } else {
+        cJSON_AddStringToObject(root, "message",
+                                enable ? "Failed to enable flight mode (AT+CFUN=4)"
+                                       : "Failed to restore normal mode (AT+CFUN=1)");
+    }
     return send_json_response(req, root);
 }
 
@@ -1651,7 +1696,7 @@ static esp_err_t api_sleep_test_post_handler(httpd_req_t *req)
         if (strcmp(act->valuestring, "start") == 0) {
             err = trip_logger_sleep_test_start();
             msg = (err == ESP_OK)
-                ? "Entering sleep in <1s. Move the MPU-6050 to trigger Wake #1."
+                ? "Entering sleep in <1s (GPIO33 OFF). Move the MPU-6050 to wake ESP32-S3, 4G & GPS."
                 : "MPU-6050 not detected on I2C1 (cannot arm wake interrupt).";
         } else if (strcmp(act->valuestring, "reset") == 0) {
             err = trip_logger_sleep_test_reset();
@@ -2056,8 +2101,15 @@ static httpd_handle_t start_webserver(const char *base_path)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_uri_handlers = 40;
+    config.max_open_sockets = 5;    /* Fits comfortably inside CONFIG_LWIP_MAX_SOCKETS=10 */
     config.stack_size = 8192;
     config.lru_purge_enable = true;
+    config.recv_wait_timeout = 3;
+    config.send_wait_timeout = 3;
+    config.keep_alive_enable = true;
+    config.keep_alive_idle = 5;
+    config.keep_alive_interval = 2;
+    config.keep_alive_count = 2;
     config.uri_match_fn = httpd_uri_match_wildcard;
 
     httpd_handle_t server = NULL;
@@ -2083,6 +2135,7 @@ static httpd_handle_t start_webserver(const char *base_path)
         { .uri = "/api/modem/at",           .method = HTTP_POST, .handler = api_modem_at_post_handler,         .user_ctx = s_web_ctx },
         { .uri = "/api/modem/reset",        .method = HTTP_POST, .handler = api_modem_reset_post_handler,      .user_ctx = s_web_ctx },
         { .uri = "/api/modem/clear_apn",    .method = HTTP_POST, .handler = api_modem_clear_apn_post_handler,  .user_ctx = s_web_ctx },
+        { .uri = "/api/modem/flight_mode",  .method = HTTP_POST, .handler = api_modem_flight_mode_post_handler,.user_ctx = s_web_ctx },
         { .uri = "/api/location",           .method = HTTP_GET,  .handler = api_location_get_handler,          .user_ctx = s_web_ctx },
         { .uri = "/api/location/clear",     .method = HTTP_POST, .handler = api_location_clear_post_handler,   .user_ctx = s_web_ctx },
         { .uri = "/api/settings",           .method = HTTP_GET,  .handler = api_settings_get_handler,          .user_ctx = s_web_ctx },
