@@ -24,6 +24,7 @@
 #include "modem_manager.h"
 #include "mpu6050_sensor.h"
 #include "status_led.h"
+#include "serial_log.h"
 #include "trip_logger.h"
 
 static const char *TAG = "4g_gateway_main";
@@ -42,6 +43,10 @@ static void on_wan_ip_changed(bool got_ip, const esp_netif_ip_info_t *ip_info, c
 
 void app_main(void)
 {
+    if (serial_log_init() != ESP_OK) {
+        ESP_LOGW(TAG, "PSRAM serial log buffer init failed; continuing with UART-only logging");
+    }
+
     ESP_LOGI(TAG, "================================================");
     ESP_LOGI(TAG, "  ESP32-S3 SIM7670G 4G Network Gateway");
     ESP_LOGI(TAG, "  USB RNDIS WAN + Dedicated UART1 AT/GNSS + WebUI");

@@ -1,8 +1,11 @@
 (() => {
   const AUTH_KEY = 'gw_auth';
-  let authHeader = sessionStorage.getItem(AUTH_KEY);
+  let authHeader = null;
+  try {
+    authHeader = sessionStorage.getItem(AUTH_KEY);
+  } catch (_) {}
   if (!authHeader) {
-    window.location.href = '/login.html';
+    window.location.replace('/login.html');
     return;
   }
 
@@ -22,6 +25,7 @@
     location: 'Location & GNSS History',
     trip: 'Trip Logger & Cloud Endpoint',
     sleeptest: 'Deep Sleep & Wake-Up Test',
+    logs: 'Serial Output Logs',
     settings: 'General Settings',
   };
 
@@ -920,14 +924,108 @@
     showToast(r.ok ? 'MPU-6050 gyro calibration started (keep still)' : 'MPU-6050 not detected', !r.ok);
   });
 
+  function updateImuLogUi(d) {
+    const badge = document.getElementById('imu-log-badge');
+    const stats = document.getElementById('imu-log-stats');
+    if (!badge || !stats) return;
+    if (d.active) {
+      setBadge(badge, 'Recording', 'badge-ok');
+    } else if (d.file_exists) {
+      setBadge(badge, 'Stopped (Saved)', 'badge-info');
+    } else {
+      setBadge(badge, 'Stopped', 'badge-warn');
+    }
+    stats.textContent = `${d.samples_logged || 0} samples (${fmtBytes(d.file_bytes || 0)})`;
+    const dlBtn = document.getElementById('btn-imu-log-download');
+    if (dlBtn) dlBtn.disabled = !d.file_exists;
+  }
+
+  async function refreshImuLogStatus() {
+    try {
+      const d = await api('/api/imu/log');
+      updateImuLogUi(d);
+    } catch (_) {}
+  }
+
+  document.getElementById('btn-imu-log-start').addEventListener('click', async () => {
+    const r = await api('/api/imu/log', { method: 'POST', body: { action: 'start' } });
+    updateImuLogUi(r);
+    showToast(r.ok ? 'MPU data logger started' : 'Failed to start MPU logger (check sensor)', !r.ok);
+  });
+
+  document.getElementById('btn-imu-log-stop').addEventListener('click', async () => {
+    const r = await api('/api/imu/log', { method: 'POST', body: { action: 'stop' } });
+    updateImuLogUi(r);
+    showToast('MPU data logger stopped');
+  });
+
+  document.getElementById('btn-imu-log-clear').addEventListener('click', async () => {
+    const r = await api('/api/imu/log', { method: 'POST', body: { action: 'clear' } });
+    updateImuLogUi(r);
+    showToast('MPU data log cleared');
+  });
+
+  document.getElementById('btn-imu-log-download').addEventListener('click', async () => {
+    try {
+      const res = await fetch('/api/imu/log/download', { headers: { Authorization: authHeader } });
+      if (res.status === 401) {
+        try { sessionStorage.removeItem(AUTH_KEY); } catch (_) {}
+        window.location.replace('/login.html');
+        return;
+      }
+      if (!res.ok) {
+        showToast('No MPU log file available', true);
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'mpu_log.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      showToast('Download failed: ' + e.message, true);
+    }
+  });
+
   /* -------------------- 4. Location (OpenStreetMap) -------------------- */
+  let leafletLoading = false;
+  function loadLeafletAsync() {
+    if (typeof L !== 'undefined' || leafletLoading) return;
+    leafletLoading = true;
+    const css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
+    css.crossOrigin = '';
+    document.head.appendChild(css);
+
+    const js = document.createElement('script');
+    js.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+    js.crossOrigin = '';
+    js.async = true;
+    js.onload = () => {
+      leafletLoading = false;
+      if (currentPage === 'location') {
+        initMap();
+        loadLocation().catch(() => {});
+      }
+    };
+    js.onerror = () => { leafletLoading = false; };
+    document.body.appendChild(js);
+  }
+
   function initMap() {
     if (map) return;
     const container = document.getElementById('osm-map');
     if (typeof L === 'undefined') {
       container.innerHTML = '<div style="padding:20px;color:var(--muted);">OpenStreetMap (Leaflet) tiles require internet access on your browser. GPS coordinates and history are still displayed below.</div>';
+      loadLeafletAsync();
       return;
     }
+    container.innerHTML = '';
     map = L.map('osm-map').setView([20, 0], 2);
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
@@ -943,6 +1041,7 @@
     if (document.activeElement !== histInp) histInp.value = d.history_limit;
 
     const c = d.current;
+    const qualEl = document.getElementById('loc-quality-badge');
     if (c && c.valid) {
       const fixLabel = c.fix_mode === 2 ? '2D Fix' : '3D Fix';
       setBadge(document.getElementById('loc-fix-badge'), fixLabel, 'badge-ok');
@@ -956,8 +1055,23 @@
       document.getElementById('loc-dop').textContent = c.pdop > 0 || c.hdop > 0
         ? `${c.pdop.toFixed(2)} / ${c.hdop.toFixed(2)} / ${c.vdop.toFixed(2)}${dopQ ? ' (' + dopQ + ')' : ''}`
         : '--';
+
+      const totSvs = c.total_svs || 0;
+      let qScore = 0;
+      if (!c.hdop || c.hdop <= 0) qScore += 30;
+      else if (c.hdop <= 1.0) qScore += 60;
+      else if (c.hdop <= 2.0) qScore += 50;
+      else if (c.hdop <= 3.0) qScore += 40;
+      else if (c.hdop <= 5.0) qScore += 25;
+      else if (c.hdop <= 10.0) qScore += 10;
+      qScore += Math.min(Math.floor((totSvs * 25) / 10), 25);
+      qScore += c.fix_mode === 3 ? 15 : (c.fix_mode === 2 ? 5 : 0);
+      const qLabel = qScore >= 80 ? 'Excellent' : qScore >= 60 ? 'Good' : qScore >= 40 ? 'Fair' : 'Poor';
+      const qCls = qScore >= 80 ? 'badge-ok' : qScore >= 60 ? 'badge-info' : qScore >= 40 ? 'badge-warn' : 'badge-err';
+      setBadge(qualEl, `${qLabel} (${qScore}%)`, qCls);
     } else {
       setBadge(document.getElementById('loc-fix-badge'), 'Acquiring...', 'badge-warn');
+      setBadge(qualEl, 'No Fix (0%)', 'badge-warn');
       document.getElementById('loc-dop').textContent = '--';
     }
     if (c) {
@@ -1169,7 +1283,7 @@
       document.getElementById('trip-cfg-devid').value = cfg.device_id || '';
       document.getElementById('trip-cfg-logint').value = cfg.log_interval_sec || 10;
       document.getElementById('trip-cfg-drift').value = cfg.gps_drift_radius_m || 35;
-      document.getElementById('trip-cfg-timeout').value = ((cfg.trip_timeout_sec || 1200) / 60).toFixed(1).replace(/\.0$/, '');
+      document.getElementById('trip-cfg-timeout').value = ((cfg.trip_timeout_sec || 900) / 60).toFixed(1).replace(/\.0$/, '');
       document.getElementById('trip-cfg-gthr').value = (cfg.motion_g_threshold || 0.15).toFixed(2);
       document.getElementById('trip-cfg-tlsskip').checked = !!cfg.tls_skip_verify;
       tripFormLoaded = true;
@@ -1267,6 +1381,151 @@
     }
   });
 
+  async function loadImuConfig() {
+    try {
+      const d = await api('/api/imu/config');
+      const dpsEl = document.getElementById('imu-cfg-gyro-dps');
+      const secEl = document.getElementById('imu-cfg-gyro-sec');
+      if (dpsEl && document.activeElement !== dpsEl && typeof d.gyro_wake_dps === 'number') {
+        dpsEl.value = d.gyro_wake_dps.toFixed(2);
+      }
+      if (secEl && document.activeElement !== secEl && typeof d.gyro_wake_sec === 'number') {
+        secEl.value = d.gyro_wake_sec;
+      }
+    } catch (_) {}
+  }
+
+  document.getElementById('btn-imu-cfg-save').addEventListener('click', async () => {
+    try {
+      const gyro_wake_dps = parseFloat(document.getElementById('imu-cfg-gyro-dps').value);
+      const gyro_wake_sec = parseInt(document.getElementById('imu-cfg-gyro-sec').value, 10);
+      const r = await api('/api/imu/config', {
+        method: 'POST',
+        body: { gyro_wake_dps, gyro_wake_sec },
+      });
+      document.getElementById('imu-cfg-gyro-dps').value = r.gyro_wake_dps.toFixed(2);
+      document.getElementById('imu-cfg-gyro-sec').value = r.gyro_wake_sec;
+      showToast(`Gyro wake saved: ${r.gyro_wake_dps.toFixed(2)} deg/s for ${r.gyro_wake_sec}s`);
+    } catch (e) {
+      showToast('Save failed: ' + e.message, true);
+    }
+  });
+
+  /* -------------------- 9. Serial Logs (PSRAM) -------------------- */
+  let logSeq = 0;
+  let logRawText = '';
+  const LOG_MAX_CLIENT_CHARS = 120000;
+
+  function stripAnsi(s) {
+    return s.replace(/\x1b\[[0-9;]*m/g, '');
+  }
+
+  function renderSerialLogs() {
+    const outEl = document.getElementById('serial-log-output');
+    const filter = (document.getElementById('logs-filter').value || '').trim().toLowerCase();
+    const autoScroll = document.getElementById('logs-autoscroll').checked;
+
+    let text = logRawText;
+    if (filter) {
+      text = logRawText
+        .split('\n')
+        .filter(line => line.toLowerCase().includes(filter))
+        .join('\n');
+    }
+    outEl.textContent = text || (logRawText ? '(No lines match filter)' : '(Serial log buffer is empty)');
+    if (autoScroll) {
+      outEl.scrollTop = outEl.scrollHeight;
+    }
+  }
+
+  async function loadSerialLogs(forceFull = false) {
+    if (forceFull) {
+      logSeq = 0;
+      logRawText = '';
+    }
+    const res = await fetch('/api/logs?since=' + logSeq, {
+      headers: { Authorization: authHeader },
+      cache: 'no-store',
+    });
+    if (res.status === 401) {
+      try { sessionStorage.removeItem(AUTH_KEY); } catch (_) {}
+      window.location.replace('/login.html');
+      return;
+    }
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+
+    const cap = parseInt(res.headers.get('X-Log-Capacity') || '0', 10);
+    const used = parseInt(res.headers.get('X-Log-Used') || '0', 10);
+    const total = parseInt(res.headers.get('X-Log-Total') || '0', 10);
+    const truncated = res.headers.get('X-Log-Truncated') === '1';
+
+    let chunk = stripAnsi(await res.text());
+
+    if (truncated || forceFull) {
+      // If we started mid-buffer after wraparound, drop partial first line for clean display
+      if (truncated && chunk.includes('\n')) {
+        const nl = chunk.indexOf('\n');
+        chunk = chunk.slice(nl + 1);
+      }
+      logRawText = chunk;
+    } else if (chunk.length > 0) {
+      logRawText += chunk;
+      if (logRawText.length > LOG_MAX_CLIENT_CHARS) {
+        const cut = logRawText.length - LOG_MAX_CLIENT_CHARS;
+        const nl = logRawText.indexOf('\n', cut);
+        logRawText = nl >= 0 ? logRawText.slice(nl + 1) : logRawText.slice(cut);
+      }
+    }
+
+    logSeq = total;
+    const metaEl = document.getElementById('logs-meta');
+    if (metaEl) {
+      metaEl.textContent = `Buffer: ${fmtBytes(used)} / ${fmtBytes(cap)} (total logged: ${fmtBytes(total)}, PSRAM only)`;
+    }
+    renderSerialLogs();
+  }
+
+  document.getElementById('btn-logs-refresh').addEventListener('click', () => {
+    loadSerialLogs(false).catch(e => showToast('Log fetch failed: ' + e.message, true));
+  });
+
+  document.getElementById('btn-logs-clear').addEventListener('click', async () => {
+    try {
+      await api('/api/logs/clear', { method: 'POST' });
+      logRawText = '';
+      renderSerialLogs();
+      await loadSerialLogs(true);
+      showToast('Serial log buffer cleared');
+    } catch (e) {
+      showToast('Clear failed: ' + e.message, true);
+    }
+  });
+
+  document.getElementById('btn-logs-download').addEventListener('click', async () => {
+    try {
+      const res = await fetch('/api/logs/download', { headers: { Authorization: authHeader } });
+      if (res.status === 401) {
+        try { sessionStorage.removeItem(AUTH_KEY); } catch (_) {}
+        window.location.replace('/login.html');
+        return;
+      }
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'esp32_serial.log';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      showToast('Download failed: ' + e.message, true);
+    }
+  });
+
+  document.getElementById('logs-filter').addEventListener('input', () => renderSerialLogs());
+
   /* -------------------- Polling Loop -------------------- */
   function refreshCurrentPage() {
     if (document.hidden) return;
@@ -1275,12 +1534,17 @@
     else if (currentPage === 'modem') loadModemInfo().catch(() => {});
     else if (currentPage === 'sms') loadSms().catch(() => {});
     else if (currentPage === 'imu') {
+      loadImuConfig();
+      refreshImuLogStatus();
       if (document.getElementById('imu-live-toggle').checked) startImuStream();
       else pollImuOnce(false).catch(() => {});
     }
     else if (currentPage === 'location') loadLocation().catch(() => {});
     else if (currentPage === 'trip') loadTrip(false).catch(() => {});
     else if (currentPage === 'sleeptest') loadSleepTest().catch(() => {});
+    else if (currentPage === 'logs') {
+      if (document.getElementById('logs-autorefresh').checked) loadSerialLogs(false).catch(() => {});
+    }
     else if (currentPage === 'settings') loadSettings().catch(() => {});
   }
 

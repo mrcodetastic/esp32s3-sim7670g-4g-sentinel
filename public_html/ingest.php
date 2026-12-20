@@ -16,6 +16,8 @@ declare(strict_types=1);
 /* ===================== Configuration ===================== */
 const INGEST_ENABLED = true;                 // Set to false to disable POST ingestion (returns HTTP 503)
 const API_KEY = '';                          // Set a secret string to require X-API-Key on POST (empty = open)
+const DASHBOARD_USER = '';                   // Set username + password below to protect Dashboard/JSON/GPX/Delete
+const DASHBOARD_PASS = '';                   // (Leaves ESP32 POST telemetry ingestion unaffected)
 const DB_PATH = __DIR__ . '/trips.sqlite';   // SQLite database file (auto-created)
 const MAX_BODY_BYTES = 524288;               // 512 KB max POST payload
 /* ========================================================= */
@@ -123,6 +125,48 @@ try {
 }
 
 $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
+$isTelemetryPost = ($method === 'POST' && ($_POST['action'] ?? '') !== 'delete');
+
+/* Optional Basic Auth for Dashboard / JSON / GPX / Delete (never blocks ESP32 telemetry POST) */
+if (!$isTelemetryPost && DASHBOARD_USER !== '' && DASHBOARD_PASS !== '') {
+    $u = (string)($_SERVER['PHP_AUTH_USER'] ?? '');
+    $p = (string)($_SERVER['PHP_AUTH_PW'] ?? '');
+    if ($u === '' && !empty($_SERVER['HTTP_AUTHORIZATION']) && stripos($_SERVER['HTTP_AUTHORIZATION'], 'Basic ') === 0) {
+        $decoded = base64_decode(substr($_SERVER['HTTP_AUTHORIZATION'], 6), true);
+        if ($decoded !== false && str_contains($decoded, ':')) {
+            [$u, $p] = explode(':', $decoded, 2);
+        }
+    }
+    if (!hash_equals(DASHBOARD_USER, $u) || !hash_equals(DASHBOARD_PASS, $p)) {
+        header('WWW-Authenticate: Basic realm="ESP32-S3 Tracker Dashboard"');
+        http_response_code(401);
+        echo 'Unauthorized';
+        exit;
+    }
+}
+
+/* ===================== POST: Delete Trip from UI ===================== */
+if ($method === 'POST' && ($_POST['action'] ?? '') === 'delete') {
+    $delTripId = trim((string)($_POST['trip_id'] ?? ''));
+    if ($delTripId !== '') {
+        try {
+            $pdo->beginTransaction();
+            $d1 = $pdo->prepare('DELETE FROM telemetry_points WHERE trip_id = :id');
+            $d1->execute([':id' => $delTripId]);
+            $d2 = $pdo->prepare('DELETE FROM trips WHERE trip_id = :id');
+            $d2->execute([':id' => $delTripId]);
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            jsonResponse(500, ['ok' => false, 'error' => 'Delete failed: ' . $e->getMessage()]);
+        }
+    }
+    $redirect = strtok($_SERVER['REQUEST_URI'] ?? 'ingest.php', '?') ?: 'ingest.php';
+    header('Location: ' . $redirect, true, 303);
+    exit;
+}
 
 /* ===================== POST: Ingest Batched Telemetry ===================== */
 if ($method === 'POST') {
@@ -374,6 +418,8 @@ header('Content-Type: text/html; charset=utf-8');
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ESP32-S3 4G Tracker — Trip Logger</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
 <style>
   body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
   h1 { margin: 0 0 6px; font-size: 1.4rem; }
@@ -387,6 +433,19 @@ header('Content-Type: text/html; charset=utf-8');
   .completed { background: #1e3a8a; color: #93c5fd; }
   a { color: #38bdf8; text-decoration: none; }
   a:hover { text-decoration: underline; }
+  .btn-map { background: #0369a1; color: #e0f2fe; border: 1px solid #0284c7; border-radius: 5px; padding: 3px 8px; font-size: 0.78rem; cursor: pointer; }
+  .btn-map:hover { background: #0284c7; }
+  .btn-del { background: #7f1d1d; color: #fecaca; border: 1px solid #991b1b; border-radius: 5px; padding: 3px 8px; font-size: 0.78rem; cursor: pointer; }
+  .btn-del:hover { background: #991b1b; }
+  .modal-backdrop { display: none; position: fixed; inset: 0; background: rgba(2, 6, 23, 0.82); z-index: 1000; align-items: center; justify-content: center; padding: 16px; }
+  .modal-backdrop.open { display: flex; }
+  .modal-box { background: #1e293b; border: 1px solid #334155; border-radius: 12px; width: min(1100px, 96vw); height: min(760px, 90vh); display: flex; flex-direction: column; overflow: hidden; }
+  .modal-hdr { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-bottom: 1px solid #334155; }
+  .modal-title { font-weight: 600; font-size: 1rem; font-family: monospace; }
+  .modal-meta { color: #94a3b8; font-size: 0.82rem; margin-left: auto; }
+  .btn-close { background: #334155; color: #e2e8f0; border: none; border-radius: 6px; padding: 5px 12px; cursor: pointer; font-size: 0.85rem; }
+  .btn-close:hover { background: #475569; }
+  #tripMap { flex: 1; width: 100%; background: #0f172a; }
 </style>
 </head>
 <body>
@@ -428,13 +487,128 @@ header('Content-Type: text/html; charset=utf-8');
             <td><?= number_format((float)$t['peak_g'], 2) ?> g</td>
             <td><?= (int)$t['point_count'] ?></td>
             <td>
+              <button type="button" class="btn-map" onclick="openTripMap('<?= htmlspecialchars((string)$t['trip_id'], ENT_QUOTES) ?>')">View on Map</button> &middot;
               <a href="?format=json&amp;trip_id=<?= urlencode((string)$t['trip_id']) ?>">JSON</a> &middot;
-              <a href="?format=gpx&amp;trip_id=<?= urlencode((string)$t['trip_id']) ?>">GPX</a>
+              <a href="?format=gpx&amp;trip_id=<?= urlencode((string)$t['trip_id']) ?>">GPX</a> &middot;
+              <form method="post" style="display:inline;" onsubmit="return confirm('Delete trip <?= htmlspecialchars((string)$t['trip_id'], ENT_QUOTES) ?> and all its telemetry points?');">
+                <input type="hidden" name="action" value="delete">
+                <input type="hidden" name="trip_id" value="<?= htmlspecialchars((string)$t['trip_id'], ENT_QUOTES) ?>">
+                <button type="submit" class="btn-del">Delete</button>
+              </form>
             </td>
           </tr>
         <?php endforeach; endif; ?>
       </tbody>
     </table>
   </div>
+  <div id="mapModal" class="modal-backdrop" onclick="if(event.target===this)closeTripMap()">
+    <div class="modal-box">
+      <div class="modal-hdr">
+        <span id="mapTitle" class="modal-title">Trip Map</span>
+        <span id="mapMeta" class="modal-meta">Loading...</span>
+        <button type="button" class="btn-close" onclick="closeTripMap()">Close</button>
+      </div>
+      <div id="tripMap"></div>
+    </div>
+  </div>
+
+  <script>
+  let tripMap = null;
+  let tripLayerGroup = null;
+  let tripPolyline = null;
+  let activePoints = [];
+
+  function ensureMap() {
+    if (tripMap) return;
+    tripMap = L.map('tripMap');
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap contributors'
+    }).addTo(tripMap);
+    tripLayerGroup = L.layerGroup().addTo(tripMap);
+    tripMap.on('zoomend', renderSimplifiedTrack);
+  }
+
+  function simplifyForCurrentZoom(points, minPx) {
+    if (!tripMap || points.length <= 2) return points;
+    const minDistSq = minPx * minPx;
+    const kept = [points[0]];
+    let lastPt = tripMap.latLngToLayerPoint([points[0].lat, points[0].lon]);
+    for (let i = 1; i < points.length - 1; i++) {
+      const p = tripMap.latLngToLayerPoint([points[i].lat, points[i].lon]);
+      const dx = p.x - lastPt.x;
+      const dy = p.y - lastPt.y;
+      if ((dx * dx + dy * dy) >= minDistSq) {
+        kept.push(points[i]);
+        lastPt = p;
+      }
+    }
+    kept.push(points[points.length - 1]);
+    return kept;
+  }
+
+  function renderSimplifiedTrack() {
+    if (!tripMap || !activePoints.length) return;
+    const zoom = tripMap.getZoom();
+    // Use 4px screen-space threshold so thousands of points collapse cleanly when zoomed out
+    const simplified = simplifyForCurrentZoom(activePoints, 4);
+    const latlngs = simplified.map(p => [p.lat, p.lon]);
+    if (tripPolyline) {
+      tripPolyline.setLatLngs(latlngs);
+    } else {
+      tripPolyline = L.polyline(latlngs, { color: '#38bdf8', weight: 4, opacity: 0.9 }).addTo(tripLayerGroup);
+    }
+    document.getElementById('mapMeta').textContent =
+      `Showing ${simplified.length.toLocaleString()} / ${activePoints.length.toLocaleString()} GPS points (zoom ${zoom})`;
+  }
+
+  async function openTripMap(tripId) {
+    const modal = document.getElementById('mapModal');
+    document.getElementById('mapTitle').textContent = tripId;
+    document.getElementById('mapMeta').textContent = 'Loading GPS points...';
+    modal.classList.add('open');
+
+    ensureMap();
+    tripLayerGroup.clearLayers();
+    tripPolyline = null;
+    activePoints = [];
+
+    setTimeout(() => tripMap.invalidateSize(), 50);
+
+    try {
+      const res = await fetch(`?format=json&trip_id=${encodeURIComponent(tripId)}`);
+      const data = await res.json();
+      if (!data.ok || !Array.isArray(data.points)) {
+        document.getElementById('mapMeta').textContent = 'Failed to load trip points';
+        return;
+      }
+      activePoints = data.points.filter(p => Number(p.gps_valid) === 1 && (Number(p.lat) !== 0 || Number(p.lon) !== 0));
+      if (!activePoints.length) {
+        document.getElementById('mapMeta').textContent = 'No valid GPS fix points in this trip';
+        tripMap.setView([0, 0], 2);
+        return;
+      }
+
+      const start = activePoints[0];
+      const end = activePoints[activePoints.length - 1];
+      L.circleMarker([start.lat, start.lon], { radius: 7, color: '#10b981', fillColor: '#34d399', fillOpacity: 1 })
+        .bindPopup(`<b>Start</b><br>${start.recorded_at}<br>Speed: ${Number(start.speed_kmh).toFixed(1)} km/h`)
+        .addTo(tripLayerGroup);
+      L.circleMarker([end.lat, end.lon], { radius: 7, color: '#ef4444', fillColor: '#f87171', fillOpacity: 1 })
+        .bindPopup(`<b>End</b><br>${end.recorded_at}<br>Speed: ${Number(end.speed_kmh).toFixed(1)} km/h`)
+        .addTo(tripLayerGroup);
+
+      const bounds = L.latLngBounds(activePoints.map(p => [p.lat, p.lon]));
+      tripMap.fitBounds(bounds, { padding: [30, 30], maxZoom: 17 });
+      renderSimplifiedTrack();
+    } catch (e) {
+      document.getElementById('mapMeta').textContent = 'Error loading trip data';
+    }
+  }
+
+  function closeTripMap() {
+    document.getElementById('mapModal').classList.remove('open');
+  }
+  </script>
 </body>
 </html>

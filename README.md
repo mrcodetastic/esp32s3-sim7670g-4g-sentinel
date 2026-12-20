@@ -66,24 +66,47 @@ flowchart TD
     Active --> WifiCheck{"0 Wi-Fi clients<br/>for 120s?"}
     WifiCheck -->|Yes| WifiOff["Stop Wi-Fi Radio (~100 mA saved)<br/>HTTP server sleeps in select()"]
     WifiCheck -->|No| MotionCheck
-    WifiOff --> MotionCheck{"Sustained motion?<br/>MPU >= threshold (0.6s)<br/>OR GPS > drift radius / >= 6 km/h"}
+    WifiOff --> MotionCheck{"Sustained motion?<br/>MPU >= threshold (0.6s)<br/>OR GPS > drift radius / >= 6 km/h<br/>OR (no GPS lock) gyro active >= 3s"}
     MotionCheck -->|Yes| Log["Log Aggregated MPU + GPS + Battery<br/>to LittleFS (/spiffs/trip_queue.jsonl)"]
     Log --> Active
-    MotionCheck -->|"Stationary for trip_timeout_sec<br/>(default 20 min, ignores HDOP > 4.0 & drift)"| EndTrip["Finalize Trip (trip_end record)"]
+    MotionCheck -->|"Stationary for trip_timeout_sec<br/>(default 15 min, ignores HDOP > 4.0 & drift)"| EndTrip["Finalize Trip (trip_end record)"]
     EndTrip --> Upload["Drain LittleFS Queue via HTTP/HTTPS POST<br/>Delete Sent Records on HTTP 2xx"]
     Upload --> Sleep
 ```
 
 #### Smart Stationary Drift Filtering
-GPS receivers naturally wander 5–25 m while parked under roofs or near buildings. To prevent false resets of the 20-minute stillness timer:
+GPS receivers naturally wander 5–25 m while parked under roofs or near buildings. To prevent false resets of the 15-minute stillness timer:
 - Fixes with poor satellite geometry (`HDOP > 4.0`) are ignored for movement detection.
 - A stationary anchor point is tracked; small wander inside `gps_drift_radius_m` (default **35 m**, configurable `10–200 m`) does not reset stillness.
 - Movement is only counted if the vehicle moves `>= gps_drift_radius_m` from the anchor, sustains GPS speed `>= 6.0 km/h` for 2 ticks, or sustains MPU linear acceleration above `motion_g_threshold` for 3 consecutive 200 ms ticks (`0.6 s`).
+- Only a **current** GPS lock is trusted (`fix_mode != 0` and fix younger than `max(15 s, 3 × GPS poll interval)`); the modem's last-known fix after losing signal is ignored.
+
+#### Gyro Stillness Fallback (No GPS Lock)
+When there is no current GPS lock (tunnel, underground car park, cold start), the MPU-6050 gyro decides whether the vehicle is still moving:
+- Gyro samples are evaluated in 1 s windows. A window is *active* if any axis has a standard deviation `>= 0.30 °/s` (road/engine rotational jitter) or a sustained rate `>= 2 °/s` away from the tracked resting bias (turning).
+- `>= 3` consecutive active seconds counts as movement and resets the stillness timer; `>= 10` consecutive active seconds starts a trip if none is running (`trigger=gyro_motion`).
+- No significant x/y/z rotation for `trip_timeout_sec` (default **15 min**) ends the trip / returns to parked sleep. Live values are exposed under `imu.gyro_activity` in the status API for tuning (`MPU6050_GYRO_STILL_*` in `mpu6050_sensor.h`).
 
 #### Parked Sleep Options
 Configurable on the **Sleep / Wake Test** tab (persisted in NVS):
 1. **Light Sleep + 7 s Orange LED Pulse *(Default)*** — Smoothly fades the WS2812B **1 s in / 1 s out** to 33% orange every 7 seconds (2 s fade + 5 s `esp_light_sleep_start()`), waking immediately on `GPIO21` even mid-pulse.
 2. **Deep Sleep — LED Off** — Forces the WS2812B to `(0,0,0)` and enters full ESP32-S3 Deep Sleep (~20 µA on the SoC) for maximum parked battery life. *(Because `GPIO38` is not an ESP32-S3 RTC GPIO and RMT is powered off in Deep Sleep, the ULP coprocessor cannot drive the onboard WS2812B during Deep Sleep.)*
+
+### Status LED Colour Codes (WS2812B on `GPIO38`)
+
+In automatic mode, the onboard WS2812B pulses smoothly (1 s fade every 10 s while awake; orange pulse in Light Sleep):
+
+| Colour | RGB | State | Meaning |
+| :--- | :---: | :--- | :--- |
+| **Red** | `(128, 0, 0)` | `disconnected` / `connecting` / `error` | Booting, modem offline, or no 4G link (and not in intentional Flight Mode with GPS lock) |
+| **Amber** | `(128, 128, 0)` | `4g_connected` | 4G connected, waiting for a fresh GNSS lock and `8.8.8.8` ping check |
+| **Green** | `(0, 128, 0)` | `4g_and_gps_lock` | 4G attached over AT + fresh GNSS lock + ping OK (USB RNDIS not up) |
+| **Blue** | `(0, 0, 128)` | `4g_rndis_and_gps_lock` | 4G USB RNDIS WAN connected + fresh GNSS lock + ping OK (fully online) |
+| **Purple** | `(128, 0, 128)` | `gps_lock_radio_sleep` | Fresh GNSS lock active while 4G radio is intentionally asleep in Flight Mode (`AT+CFUN=4`) to save power |
+| **Orange** | Light Sleep | Parked Light Sleep | Vehicle parked in Light Sleep (modem powered off via `GPIO33`), waking periodically to check gyro movement |
+| **Off** | `(0, 0, 0)` | Parked Deep Sleep / Disabled | Deep Sleep (lowest power) or LED disabled in Web UI |
+
+*Brief activity flash overlays: **Cyan** on SMS send/receive, **White** on AT command activity.*
 
 ---
 

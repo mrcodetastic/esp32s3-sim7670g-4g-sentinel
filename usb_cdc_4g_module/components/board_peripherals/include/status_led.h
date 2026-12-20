@@ -4,12 +4,13 @@
  * Hardware (Waveshare ESP32-S3-SIM7670G-4G):
  *  - LED_RGB1 (WS2812B-0807) on GPIO38 (RGB_CTRL via R35 0R)
  *
- * Visual States (automatic mode):
- *  - LED_STATE_DISCONNECTED / ERROR : Red pulse
- *  - LED_STATE_CONNECTING           : Amber pulse
- *  - LED_STATE_4G_NO_GPS            : Blue smooth breathe
- *  - LED_STATE_4G_AND_GPS           : Green smooth breathe
- *  - Activity flash                 : Brief Cyan (SMS) / White (AT) flash overlay
+ * Visual States (automatic mode, 1s pulse every 10s):
+ *  - STATUS_LED_DISCONNECTED / ERROR / CONNECTING : Red pulse (128, 0, 0) - booting or no 4G
+ *  - STATUS_LED_4G_NO_GPS                         : Amber pulse (128, 128, 0) - 4G connected, no GNSS lock
+ *  - STATUS_LED_4G_AND_GPS                        : Green pulse (0, 128, 0) - 4G (AT) + GNSS lock
+ *  - STATUS_LED_4G_RNDIS_AND_GPS                  : Blue pulse (0, 0, 128) - 4G (RNDIS) + GNSS lock
+ *  - STATUS_LED_GPS_RADIO_SLEEP                   : Purple pulse (128, 0, 128) - GNSS lock, 4G radio asleep by design (Flight Mode)
+ *  - Activity flash                               : Brief Cyan (SMS) / White (AT) flash overlay
  */
 
 #pragma once
@@ -27,6 +28,8 @@ typedef enum {
     STATUS_LED_CONNECTING,
     STATUS_LED_4G_NO_GPS,
     STATUS_LED_4G_AND_GPS,
+    STATUS_LED_4G_RNDIS_AND_GPS,
+    STATUS_LED_GPS_RADIO_SLEEP,
     STATUS_LED_ERROR,
     STATUS_LED_MANUAL,
 } status_led_state_t;

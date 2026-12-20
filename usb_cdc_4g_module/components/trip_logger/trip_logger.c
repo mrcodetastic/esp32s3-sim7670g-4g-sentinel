@@ -47,11 +47,17 @@ static const char *TAG = "trip_logger";
 #define QUEUE_FILE_PATH         "/spiffs/trip_queue.jsonl"
 #define QUEUE_TMP_PATH          "/spiffs/trip_queue.tmp"
 #define QUEUE_MAX_BYTES         (2 * 1024 * 1024)   /* 2 MB cap inside 7 MB LittleFS */
-#define PUSH_BATCH_MAX_RECORDS  20
+#define PUSH_BATCH_MAX_RECORDS  8
 #define PUSH_PAYLOAD_BUF_SIZE   20480
 #define MOTION_START_TICKS      10                  /* 10 * 200ms = 2.0s sustained motion to start trip */
 #define MOTION_KEEP_TICKS       3                   /* 3 * 200ms = 0.6s sustained MPU motion to reset stillness timer */
-#define CAR_TRACKER_WIFI_IDLE_S 120                 /* Car Tracker: 2 minutes with no Wi-Fi clients -> Wi-Fi OFF */
+#define GYRO_MOVING_SEC         3                   /* No GPS lock: >= 3 consecutive active 1 s gyro windows = vehicle moving */
+#define GYRO_TRIP_START_SEC     5                   /* No GPS lock: >= 5 s sustained gyro activity starts a trip */
+#define GPS_FIX_MAX_AGE_MIN_S   15                  /* GPS fix older than max(15 s, 3 x poll interval) = no lock */
+#define TRIP_TIMEOUT_DEFAULT_S  900                 /* 15 min stillness (GPS, or gyro/accel when no GPS lock) */
+#define TRIP_TIMEOUT_LEGACY_S   1200                /* Previous 20 min default — migrated once to 15 min */
+#define TRIP_CFG_VERSION        2
+#define CAR_TRACKER_WIFI_IDLE_S 30                  /* Car Tracker: 30 seconds with no Wi-Fi clients -> Wi-Fi OFF */
 #define SLEEP_TEST_IDLE_TIMEOUT_S 40                /* Sleep Test: 40s with no motion & no Wi-Fi clients -> back to sleep */
 
 #define EV_PUSH_NOW_BIT         BIT0
@@ -185,6 +191,8 @@ static void agg_add_sample(const mpu6050_status_t *imu)
 /* --------------------------------------------------------------------------
  * NVS Persistence
  * -------------------------------------------------------------------------- */
+static esp_err_t save_config_to_nvs(const trip_logger_config_t *cfg);
+
 static void load_config_from_nvs(void)
 {
     memset(&s_cfg, 0, sizeof(s_cfg));
@@ -198,7 +206,7 @@ static void load_config_from_nvs(void)
     snprintf(s_cfg.device_id, sizeof(s_cfg.device_id), "esp32-%02x%02x%02x", mac[3], mac[4], mac[5]);
 
     s_cfg.log_interval_sec = 10;
-    s_cfg.trip_timeout_sec = 1200;  /* 20 minutes default */
+    s_cfg.trip_timeout_sec = TRIP_TIMEOUT_DEFAULT_S;  /* 15 minutes default */
     s_cfg.gps_drift_radius_m = 35;  /* Ignore <=35 m GPS wander when stationary */
     s_cfg.motion_g_threshold = 0.15f;
     s_cfg.tls_skip_verify = false;
@@ -242,7 +250,25 @@ static void load_config_from_nvs(void)
         s_trip_counter = u32;
     }
 
+    /* One-time migration: configs saved with the old 20 min default move to the new 15 min default.
+     * Custom (non-1200 s) user values are preserved. */
+    uint8_t cfg_ver = 0;
+    nvs_get_u8(h, "cfg_ver", &cfg_ver);
+    bool need_migrate_save = false;
+    if (cfg_ver < TRIP_CFG_VERSION) {
+        if (s_cfg.trip_timeout_sec == TRIP_TIMEOUT_LEGACY_S) {
+            ESP_LOGI(TAG, "Migrating stillness timeout %us -> %us (new default)",
+                     (unsigned)TRIP_TIMEOUT_LEGACY_S, (unsigned)TRIP_TIMEOUT_DEFAULT_S);
+            s_cfg.trip_timeout_sec = TRIP_TIMEOUT_DEFAULT_S;
+        }
+        need_migrate_save = true;
+    }
+
     nvs_close(h);
+
+    if (need_migrate_save) {
+        save_config_to_nvs(&s_cfg);
+    }
 }
 
 static esp_err_t save_config_to_nvs(const trip_logger_config_t *cfg)
@@ -262,6 +288,7 @@ static esp_err_t save_config_to_nvs(const trip_logger_config_t *cfg)
     nvs_set_u32(h, "trip_to", cfg->trip_timeout_sec);
     nvs_set_u32(h, "gps_rad", cfg->gps_drift_radius_m);
     nvs_set_u32(h, "mot_mg", (uint32_t)(cfg->motion_g_threshold * 1000.0f + 0.5f));
+    nvs_set_u8(h, "cfg_ver", TRIP_CFG_VERSION);
     err = nvs_commit(h);
     nvs_close(h);
     return err;
@@ -671,7 +698,7 @@ static bool car_tracker_wake_4g_and_upload(const trip_logger_config_t *cfg, bool
 
         mpu6050_status_t imu = {0};
         mpu6050_get_status(&imu);
-        if (imu.present && imu.linear_g >= cfg->motion_g_threshold) {
+        if (imu.present && (imu.linear_g >= cfg->motion_g_threshold || imu.gyro_active_sec >= 2)) {
             if (++motion_ticks >= 3) {
                 ESP_LOGI(TAG, "Car Tracker: sustained motion resumed during 4G wake — aborting parked sleep");
                 return false;
@@ -706,7 +733,7 @@ static bool car_tracker_wake_4g_and_upload(const trip_logger_config_t *cfg, bool
 
         mpu6050_status_t imu = {0};
         mpu6050_get_status(&imu);
-        if (imu.present && imu.linear_g >= cfg->motion_g_threshold) {
+        if (imu.present && (imu.linear_g >= cfg->motion_g_threshold || imu.gyro_active_sec >= 2)) {
             if (++motion_ticks >= 3) {
                 ESP_LOGI(TAG, "Car Tracker: sustained motion resumed during upload — aborting parked sleep");
                 return false;
@@ -736,6 +763,19 @@ static bool car_tracker_wake_4g_and_upload(const trip_logger_config_t *cfg, bool
     return true;
 }
 
+/* True only for a current GNSS lock: the modem keeps the last fix (valid=true) after the
+ * signal is lost, so also require fix_mode != 0 and a recent fix timestamp. */
+static bool gps_lock_is_fresh(const modem_location_t *loc, uint32_t poll_interval_sec)
+{
+    if (!loc || !loc->valid || loc->fix_mode == 0) {
+        return false;
+    }
+    uint32_t max_age = poll_interval_sec * 3U;
+    if (max_age < GPS_FIX_MAX_AGE_MIN_S) max_age = GPS_FIX_MAX_AGE_MIN_S;
+    uint32_t now_s = (uint32_t)(esp_timer_get_time() / 1000000LL);
+    return (now_s >= loc->uptime_sec) && ((now_s - loc->uptime_sec) <= max_age);
+}
+
 /* --------------------------------------------------------------------------
  * Trip Sampling & Aggregation Task (5 Hz MPU sampling)
  * -------------------------------------------------------------------------- */
@@ -746,9 +786,11 @@ static void trip_sampler_task(void *arg)
     int64_t idle_since_us = esp_timer_get_time();
     uint32_t tracker_wifi_idle_ticks = 0;
     bool tracker_wifi_stopped = false;
-    bool tracker_gps_locked_ever = false;
     bool tracker_flight_mode_entered = false;
     int64_t last_flight_mode_try_us = 0;
+    uint32_t gps_poll_sec = 10;
+    int64_t last_settings_read_us = 0;
+    bool prev_gps_fresh = false;
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(200)); /* 5 Hz */
@@ -784,26 +826,54 @@ static void trip_sampler_task(void *arg)
 
         int64_t now_us = esp_timer_get_time();
 
-        if (loc.valid) {
-            tracker_gps_locked_ever = true;
+        if ((now_us - last_settings_read_us) >= 5000000LL || last_settings_read_us == 0) {
+            modem_settings_t ms;
+            modem_manager_get_settings(&ms);
+            gps_poll_sec = ms.gps_poll_interval_sec ? ms.gps_poll_interval_sec : 10;
+            last_settings_read_us = now_us;
         }
+        bool gps_fresh = gps_lock_is_fresh(&loc, gps_poll_sec);
+        if (gps_fresh != prev_gps_fresh) {
+            ESP_LOGI(TAG, "GPS lock %s — stillness source: %s", gps_fresh ? "acquired" : "lost",
+                     gps_fresh ? "GPS (+accel)" : "gyro + accel");
+            prev_gps_fresh = gps_fresh;
+        }
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        trip_state_t cur_state = s_status.state;
+        xSemaphoreGive(s_state_mutex);
 
-        /* In Car Tracker mode: once Wi-Fi has timed out AND GPS has locked, put 4G into Flight Mode (AT+CFUN=4)
-         * to save cellular RF power while GNSS keeps logging the trip to LittleFS. */
-        if (is_car_tracker && tracker_wifi_stopped && tracker_gps_locked_ever &&
-            !tracker_flight_mode_entered && s_rtc_sleep_test_phase == SLEEP_TEST_IDLE &&
+        /* In Car Tracker mode:
+         *  - During an active trip without a fresh GNSS lock, wake 4G (AT+CFUN=1) for Assisted GPS
+         *    and keep it awake until GNSS lock is acquired (or re-acquired if lost).
+         *  - Once Wi-Fi has timed out AND GNSS has a fresh lock, put 4G into Flight Mode (AT+CFUN=4)
+         *    to save cellular RF power while GNSS keeps logging the trip to LittleFS. */
+        if (is_car_tracker && s_rtc_sleep_test_phase == SLEEP_TEST_IDLE &&
             (now_us - last_flight_mode_try_us) >= 15000000LL) {
-            modem_status_t mst = {0};
-            modem_manager_get_status(&mst);
-            if (mst.flight_mode) {
-                tracker_flight_mode_entered = true;
-            } else if (mst.uart_ready) {
-                last_flight_mode_try_us = now_us;
-                ESP_LOGI(TAG, "Car Tracker: Wi-Fi off & GPS locked — entering 4G Flight Mode (AT+CFUN=4) to save power");
-                if (modem_manager_set_flight_mode(true) == ESP_OK) {
+            if (cur_state == TRIP_STATE_ACTIVE && !gps_fresh) {
+                modem_status_t mst = {0};
+                modem_manager_get_status(&mst);
+                if (mst.flight_mode || tracker_flight_mode_entered) {
+                    last_flight_mode_try_us = now_us;
+                    ESP_LOGI(TAG, "Car Tracker: active trip has no GNSS lock — waking 4G (AT+CFUN=1) for GNSS assist");
+                    if (modem_manager_set_flight_mode(false) == ESP_OK) {
+                        tracker_flight_mode_entered = false;
+                    } else {
+                        ESP_LOGW(TAG, "Car Tracker: failed to wake 4G (AT+CFUN=1), will retry in 15s");
+                    }
+                }
+            } else if (tracker_wifi_stopped && gps_fresh && !tracker_flight_mode_entered) {
+                modem_status_t mst = {0};
+                modem_manager_get_status(&mst);
+                if (mst.flight_mode) {
                     tracker_flight_mode_entered = true;
-                } else {
-                    ESP_LOGW(TAG, "Car Tracker: failed to enter Flight Mode (AT+CFUN=4), will retry in 15s");
+                } else if (mst.uart_ready) {
+                    last_flight_mode_try_us = now_us;
+                    ESP_LOGI(TAG, "Car Tracker: Wi-Fi off & GPS locked — entering 4G Flight Mode (AT+CFUN=4) to save power");
+                    if (modem_manager_set_flight_mode(true) == ESP_OK) {
+                        tracker_flight_mode_entered = true;
+                    } else {
+                        ESP_LOGW(TAG, "Car Tracker: failed to enter Flight Mode (AT+CFUN=4), will retry in 15s");
+                    }
                 }
             }
         }
@@ -816,11 +886,13 @@ static void trip_sampler_task(void *arg)
         }
         bool imu_moving = (s_imu_keep_streak >= MOTION_KEEP_TICKS);
 
-        /* GPS material movement detection — filters out stationary GPS drift/accuracy wander */
+        /* GPS material movement detection — filters out stationary GPS drift/accuracy wander.
+         * Only a current lock counts: a stale last-known fix (e.g. after entering a tunnel or
+         * underground car park) must not keep reporting its last speed. */
         float gps_speed_kmh = loc.valid ? (loc.speed_knots * 1.852f) : 0.0f;
         bool good_hdop = (loc.hdop <= 0.0f || loc.hdop <= 4.0f);
         bool gps_displaced = false;
-        if (loc.valid && good_hdop) {
+        if (gps_fresh && good_hdop) {
             if (!s_has_anchor) {
                 s_anchor_lat = loc.latitude;
                 s_anchor_lon = loc.longitude;
@@ -843,19 +915,36 @@ static void trip_sampler_task(void *arg)
             s_gps_speed_streak = 0;
         }
         bool gps_moving = gps_displaced || (s_gps_speed_streak >= 2);
-        bool moving = imu_moving || gps_moving;
 
-        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-        trip_state_t cur_state = s_status.state;
-        xSemaphoreGive(s_state_mutex);
+        /* No GPS lock: fall back to the gyro (no significant x/y/z rotation = stationary) */
+        bool gyro_moving = (!gps_fresh && imu.present && imu.gyro_active_sec >= GYRO_MOVING_SEC);
+        bool gyro_start = (gyro_moving && imu.gyro_active_sec >= GYRO_TRIP_START_SEC);
+
+        bool moving = imu_moving || gps_moving || gyro_moving;
 
         if (cur_state == TRIP_STATE_IDLE) {
-            if (is_car_tracker && cfg.enabled && (imu_above || gps_moving)) {
+            if (is_car_tracker && cfg.enabled && (imu_above || gps_moving || gyro_moving)) {
                 idle_since_us = now_us;
-                s_motion_start_streak++;
-                if (s_motion_start_streak >= MOTION_START_TICKS || gps_moving) {
+                if (imu_above) {
+                    s_motion_start_streak++;
+                } else {
                     s_motion_start_streak = 0;
-                    start_new_trip_internal(gps_moving ? "gps_motion" : "mpu_motion");
+                }
+                if (s_motion_start_streak >= MOTION_START_TICKS || gps_moving || gyro_start) {
+                    s_motion_start_streak = 0;
+                    start_new_trip_internal(gps_moving ? "gps_motion" :
+                                            (gyro_start ? "gyro_motion" : "mpu_motion"));
+                    if (!gps_fresh) {
+                        modem_status_t mst = {0};
+                        modem_manager_get_status(&mst);
+                        if (mst.flight_mode || tracker_flight_mode_entered) {
+                            last_flight_mode_try_us = now_us;
+                            ESP_LOGI(TAG, "Car Tracker: trip started without GNSS lock — waking 4G (AT+CFUN=1) for GNSS assist");
+                            if (modem_manager_set_flight_mode(false) == ESP_OK) {
+                                tracker_flight_mode_entered = false;
+                            }
+                        }
+                    }
                 }
             } else {
                 s_motion_start_streak = 0;
@@ -1206,31 +1295,23 @@ static void trip_push_task(void *arg)
 /* --------------------------------------------------------------------------
  * Deep Sleep & MPU Wake-Up Test Supervisor
  * -------------------------------------------------------------------------- */
-/* Smooth 1s fade-in + 1s fade-out to 33% orange (R=255, G=90, B=0 -> peak R=84, G=30, B=0) */
+/* Smooth 0.5s fade-in + 0.5s fade-out (1s total) to 25% orange (R=255, G=90, B=0) */
 static bool orange_sleep_pulse_cb(void)
 {
-    const int steps = 50; /* 50 * 20 ms = 1000 ms per direction */
-    const float peak_r = 255.0f * 0.33f;
-    const float peak_g = 90.0f  * 0.33f;
+    const int steps = 25; /* 25 * 20 ms = 500 ms per direction (1 s total) */
+    const float peak_r = 255.0f * 0.25f;
+    const float peak_g = 90.0f  * 0.25f;
 
-    /* Fade in (1 s) */
+    /* Fade in (500 ms) */
     for (int i = 1; i <= steps; i++) {
-        if (rtc_gpio_get_level(MPU6050_INT_GPIO) == 0) {
-            status_led_set_direct_rgb(0, 0, 0);
-            return true;
-        }
         float t = (float)i / (float)steps;
         float k = 0.5f * (1.0f - cosf(3.14159265f * t));
         status_led_set_direct_rgb((uint8_t)(peak_r * k), (uint8_t)(peak_g * k), 0);
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 
-    /* Fade out (1 s) */
+    /* Fade out (500 ms) */
     for (int i = steps - 1; i >= 0; i--) {
-        if (rtc_gpio_get_level(MPU6050_INT_GPIO) == 0) {
-            status_led_set_direct_rgb(0, 0, 0);
-            return true;
-        }
         float t = (float)i / (float)steps;
         float k = 0.5f * (1.0f - cosf(3.14159265f * t));
         status_led_set_direct_rgb((uint8_t)(peak_r * k), (uint8_t)(peak_g * k), 0);
@@ -1262,12 +1343,13 @@ static void enter_lowest_power_deep_sleep(void)
 
     /* Gracefully power off SIM7670G via AT+CPOF + 2.5s Toff BEFORE cutting GPIO33 VVBAT
      * (per A7670/SIM7670G Hardware Design Section 3.2.2 to prevent NOR flash corruption). */
+    mpu6050_log_stop();
     modem_manager_safe_power_off();
     vTaskDelay(pdMS_TO_TICKS(150));
 
     if (cfg.sleep_light_pulse) {
-        ESP_LOGI(TAG, "Entering Light Sleep + 7s 33%% orange LED pulse (2s pulse + 5s sleep, MPU INT=GPIO21)...");
-        mpu6050_enter_light_sleep_wom(orange_sleep_pulse_cb, 5000);
+        ESP_LOGI(TAG, "Entering Light Sleep + 10s sleep / 1s 25%% orange LED pulse (gyro wake)...");
+        mpu6050_enter_light_sleep_wom(orange_sleep_pulse_cb, 10000);
         /* Motion detected! Reboot cleanly into the next sleep-test phase */
         s_rtc_light_sleep_mpu_wake = true;
         esp_restart();
@@ -1324,7 +1406,7 @@ static void sleep_test_supervisor_task(void *arg)
         } else {
             motion_streak = 0;
         }
-        bool moving = (motion_streak >= 2);
+        bool moving = (motion_streak >= 2) || (imu.present && imu.gyro_active_sec >= 2);
 
         /* 3. Check connected Wi-Fi SoftAP clients */
         wifi_sta_list_t sta_list = {0};
@@ -1380,7 +1462,7 @@ esp_err_t trip_logger_init(void)
     refresh_queue_stats_locked();
     xSemaphoreGive(s_queue_mutex);
 
-    xTaskCreate(trip_sampler_task, "trip_sampler", 4096, NULL, 4, NULL);
+    xTaskCreate(trip_sampler_task, "trip_sampler", 8192, NULL, 4, NULL);
     xTaskCreate(trip_push_task, "trip_push", 10240, NULL, 4, NULL);
 
     /* Advance Sleep & Wake-Up Test state machine if woken from deep or light sleep */

@@ -1,0 +1,4 @@
+# Protect SQLite database and auth files from direct download
+<FilesMatch "\.(sqlite|sqlite-wal|sqlite-shm|db|htpasswd)$">
+    Require all denied
+</FilesMatch>

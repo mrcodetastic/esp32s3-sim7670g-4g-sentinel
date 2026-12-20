@@ -105,6 +105,7 @@ static iot_eth_handle_t s_eth_handle = NULL;
 static iot_eth_netif_glue_handle_t s_eth_glue = NULL;
 static esp_netif_t *s_rndis_netif = NULL;
 static bool s_gnss_powered = false;
+static bool s_cping_ok = false;
 static modem_ppp_ip_cb_t s_ip_cb = NULL;
 static bool s_modem_power_on = false;
 static volatile bool s_reset_in_progress = false;
@@ -406,22 +407,29 @@ static const char *cnsmod_mode_str(int mode)
 /* Must be called with s_state_mutex held */
 static void sync_status_led_locked(void)
 {
-    status_led_state_t led_st = STATUS_LED_DISCONNECTED;
-    switch (s_status.ppp_state) {
-    case MODEM_PPP_STATE_CONNECTED:
-        led_st = s_current_loc.valid ? STATUS_LED_4G_AND_GPS : STATUS_LED_4G_NO_GPS;
-        break;
-    case MODEM_PPP_STATE_CONNECTING:
-    case MODEM_PPP_STATE_RECONNECTING:
-        led_st = STATUS_LED_CONNECTING;
-        break;
-    case MODEM_PPP_STATE_ERROR:
-        led_st = STATUS_LED_ERROR;
-        break;
-    case MODEM_PPP_STATE_DISCONNECTED:
-    default:
-        led_st = STATUS_LED_DISCONNECTED;
-        break;
+    bool rndis_up = (s_status.ppp_state == MODEM_PPP_STATE_CONNECTED);
+    bool at_4g_up = (s_status.uart_ready && !s_status.flight_mode &&
+                     (s_status.cgatt_state == 1 || s_status.pdp_active == 1 || s_status.pdp_ip[0] != '\0'));
+
+    uint32_t now_sec = (uint32_t)(esp_timer_get_time() / 1000000LL);
+    uint32_t max_age_sec = (s_settings.gps_poll_interval_sec > 0) ? (s_settings.gps_poll_interval_sec * 3U) : 30U;
+    if (max_age_sec < 20U) {
+        max_age_sec = 20U;
+    }
+    bool gnss_locked = (s_current_loc.valid && now_sec >= s_current_loc.uptime_sec &&
+                        (now_sec - s_current_loc.uptime_sec) <= max_age_sec);
+
+    status_led_state_t led_st;
+    if (s_status.flight_mode && gnss_locked) {
+        led_st = STATUS_LED_GPS_RADIO_SLEEP;     /* Purple pulse: GPS locked, 4G radio asleep by design */
+    } else if (!rndis_up && !at_4g_up) {
+        led_st = STATUS_LED_DISCONNECTED;        /* Red pulse: booting or no 4G */
+    } else if (!gnss_locked || !s_cping_ok) {
+        led_st = STATUS_LED_4G_NO_GPS;           /* Amber pulse: 4G connected, waiting for GNSS + 8.8.8.8 ping */
+    } else if (rndis_up) {
+        led_st = STATUS_LED_4G_RNDIS_AND_GPS;    /* Blue pulse: 4G + RNDIS + GNSS + ping OK */
+    } else {
+        led_st = STATUS_LED_4G_AND_GPS;          /* Green pulse: 4G (AT) + GNSS + ping OK */
     }
     status_led_set_state(led_st);
 }
@@ -1236,8 +1244,25 @@ static void poll_gnss_location(void)
     sync_status_led_locked();
     xSemaphoreGive(s_state_mutex);
 
-    ESP_LOGI(TAG, "[GPS] Fix: %.6f, %.6f | Alt=%.1fm | Spd=%.1fkn | UTC=%s",
-             loc.latitude, loc.longitude, loc.altitude_m, loc.speed_knots, loc.utc_time);
+    int total_svs = loc.gps_svs + loc.glonass_svs + loc.beidou_svs + loc.galileo_svs;
+    int q_score = 0;
+    if (loc.hdop <= 0.0f) q_score += 30;
+    else if (loc.hdop <= 1.0f) q_score += 60;
+    else if (loc.hdop <= 2.0f) q_score += 50;
+    else if (loc.hdop <= 3.0f) q_score += 40;
+    else if (loc.hdop <= 5.0f) q_score += 25;
+    else if (loc.hdop <= 10.0f) q_score += 10;
+    int sv_pts = (total_svs * 25) / 10;
+    if (sv_pts > 25) sv_pts = 25;
+    q_score += sv_pts;
+    q_score += (loc.fix_mode == 3) ? 15 : (loc.fix_mode == 2 ? 5 : 0);
+    const char *q_label = (q_score >= 80) ? "Excellent" :
+                          (q_score >= 60) ? "Good" :
+                          (q_score >= 40) ? "Fair" : "Poor";
+
+    ESP_LOGI(TAG, "[GPS] Fix: %.6f, %.6f | Alt=%.1fm | Spd=%.1fkn | %s (%d%%, %dD, SVs=%d, HDOP=%.2f) | UTC=%s",
+             loc.latitude, loc.longitude, loc.altitude_m, loc.speed_knots,
+             q_label, q_score, loc.fix_mode, total_svs, loc.hdop, loc.utc_time);
 }
 
 /* --------------------------------------------------------------------------
@@ -1351,6 +1376,48 @@ static bool ensure_usb_rndis_mode(void)
     return false;
 }
 
+/* Check internet reachability over UART1 AT using AT+CPING="8.8.8.8",1,1 */
+static bool uart_cping_8888(void)
+{
+    if (!s_uart_mutex) {
+        return false;
+    }
+    if (xSemaphoreTake(s_uart_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
+        return false;
+    }
+
+    char resp[256] = {0};
+    uart_flush_input(CONFIG_MODEM_UART_NUM);
+    const char *cmd = "AT+CPING=\"8.8.8.8\",1,1\r\n";
+    uart_write_bytes(CONFIG_MODEM_UART_NUM, cmd, strlen(cmd));
+
+    bool ok = false;
+    size_t total = 0;
+    int64_t deadline = esp_timer_get_time() + 5000000LL;
+    while (esp_timer_get_time() < deadline) {
+        size_t avail = sizeof(resp) - 1 - total;
+        if (avail == 0) {
+            break;
+        }
+        int r = uart_read_bytes(CONFIG_MODEM_UART_NUM, (uint8_t *)(resp + total), avail, pdMS_TO_TICKS(50));
+        if (r > 0) {
+            total += (size_t)r;
+            resp[total] = '\0';
+            if (strstr(resp, "+CPING: 1,") != NULL || strstr(resp, "+CPING: 3,1,1") != NULL) {
+                ok = true;
+                break;
+            }
+            if (strstr(resp, "+CPING: 3,1,0") != NULL || strstr(resp, "+CPING: 2") != NULL ||
+                strstr(resp, "ERROR") != NULL) {
+                break;
+            }
+        }
+    }
+
+    xSemaphoreGive(s_uart_mutex);
+    return ok;
+}
+
 static void modem_telemetry_task(void *arg)
 {
     char resp[128];
@@ -1362,6 +1429,8 @@ static void modem_telemetry_task(void *arg)
     int64_t gnss_powered_since_us = 0;
     int64_t last_cell_poll_us = 0;
     int64_t last_gps_poll_us = 0;
+    int64_t last_cping_us = 0;
+    int at_fail_count = 0;
 
     ESP_LOGI(TAG, "UART1 telemetry & GNSS task started");
 
@@ -1374,9 +1443,26 @@ static void modem_telemetry_task(void *arg)
 
         if (!uart_ok) {
             if (modem_manager_send_at("AT", resp, sizeof(resp), 1500, NULL) == ESP_OK) {
+                at_fail_count = 0;
                 modem_manager_send_at("ATE0", resp, sizeof(resp), 1500, NULL);
+
+                /* Ensure modem is not left in Flight Mode (AT+CFUN=4) from a previous run/reflash */
+                if (modem_manager_send_at("AT+CFUN?", resp, sizeof(resp), 2000, NULL) == ESP_OK) {
+                    const char *p = strstr(resp, "+CFUN:");
+                    int fun = -1;
+                    if (p && sscanf(p, "+CFUN: %d", &fun) == 1 && fun != 1) {
+                        ESP_LOGW(TAG, "Modem booted in CFUN=%d — forcing normal mode (AT+CFUN=1)", fun);
+                        if (modem_manager_send_at("AT+CFUN=1", resp, sizeof(resp), 5000, NULL) == ESP_OK) {
+                            vTaskDelay(pdMS_TO_TICKS(5000)); /* Allow RF/SIM/LTE attach to settle */
+                        }
+                    }
+                }
+
                 xSemaphoreTake(s_state_mutex, portMAX_DELAY);
                 s_status.uart_ready = true;
+                s_status.flight_mode = false;
+                s_status.cfun_mode = 1;
+                sync_status_led_locked();
                 xSemaphoreGive(s_state_mutex);
                 ESP_LOGI(TAG, "Dedicated UART1 AT channel synced and ready");
                 static_info_loaded = false;
@@ -1386,7 +1472,18 @@ static void modem_telemetry_task(void *arg)
                 agps_requested = false;
                 gnss_powered_since_us = 0;
             } else {
-                vTaskDelay(pdMS_TO_TICKS(2000));
+                at_fail_count++;
+                if (at_fail_count >= 5) {
+                    at_fail_count = 0;
+                    ESP_LOGW(TAG, "Modem AT unresponsive — power-cycling VVBAT (GPIO%d) to recover from prior AT+CPOF",
+                             CONFIG_MODEM_POWER_GPIO);
+                    board_modem_power_set(false);
+                    vTaskDelay(pdMS_TO_TICKS(1500));
+                    board_modem_power_set(true);
+                    vTaskDelay(pdMS_TO_TICKS(3000));
+                } else {
+                    vTaskDelay(pdMS_TO_TICKS(2000));
+                }
                 continue;
             }
         }
@@ -1502,6 +1599,9 @@ static void modem_telemetry_task(void *arg)
         if (now_us - last_cell_poll_us >= 10000000LL) {
             last_cell_poll_us = now_us;
             poll_cellular_telemetry();
+            xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+            sync_status_led_locked();
+            xSemaphoreGive(s_state_mutex);
 
             /* One-time read-only startup diagnostic summary once SIM & network attach */
             if (!startup_diag_logged) {
@@ -1525,6 +1625,30 @@ static void modem_telemetry_task(void *arg)
             (now_us - last_gps_poll_us >= (int64_t)cfg.gps_poll_interval_sec * 1000000LL)) {
             last_gps_poll_us = now_us;
             poll_gnss_location();
+            xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+            sync_status_led_locked();
+            xSemaphoreGive(s_state_mutex);
+        }
+
+        /* Periodically verify internet reachability via AT+CPING="8.8.8.8",1,1 before allowing Green/Blue LED */
+        bool data_ready = modem_manager_is_cellular_data_ready();
+        if (!data_ready) {
+            if (s_cping_ok) {
+                xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+                s_cping_ok = false;
+                sync_status_led_locked();
+                xSemaphoreGive(s_state_mutex);
+            }
+        } else if ((now_us - last_cping_us >= 30000000LL) || (last_cping_us == 0)) {
+            last_cping_us = now_us;
+            bool ping_ok = uart_cping_8888();
+            if (ping_ok != s_cping_ok) {
+                ESP_LOGI(TAG, "UART1 AT+CPING 8.8.8.8 -> %s", ping_ok ? "OK" : "FAILED");
+                xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+                s_cping_ok = ping_ok;
+                sync_status_led_locked();
+                xSemaphoreGive(s_state_mutex);
+            }
         }
 
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -2317,7 +2441,8 @@ esp_err_t modem_manager_set_flight_mode(bool enable)
         sync_status_led_locked();
         xSemaphoreGive(s_state_mutex);
 
-        /* Give cellular radio time to re-attach before watchdog escalates */
+        /* Give cellular radio time to re-attach before watchdog/AT callers proceed */
+        vTaskDelay(pdMS_TO_TICKS(5000));
         s_modem_boot_grace_until_us = esp_timer_get_time() + (15LL * 1000000LL);
 
         if (usb_up && s_rndis_netif) {
@@ -2515,13 +2640,16 @@ esp_err_t modem_manager_http_post(const char *url, const char *api_key,
         goto cleanup;
     }
 
-    /* Stream JSON payload in 512-byte chunks */
+    /* Stream JSON payload in 128-byte chunks with brief pacing (no HW flow control on UART1) */
     size_t sent = 0;
     while (sent < body_len) {
-        size_t chunk = (body_len - sent > 512) ? 512 : (body_len - sent);
+        size_t chunk = (body_len - sent > 128) ? 128 : (body_len - sent);
         uart_write_bytes(CONFIG_MODEM_UART_NUM, json_body + sent, chunk);
         uart_wait_tx_done(CONFIG_MODEM_UART_NUM, pdMS_TO_TICKS(2000));
         sent += chunk;
+        if (sent < body_len) {
+            vTaskDelay(pdMS_TO_TICKS(15));
+        }
     }
 
     /* Wait for OK after payload transfer */
@@ -2540,7 +2668,8 @@ esp_err_t modem_manager_http_post(const char *url, const char *api_key,
         }
     }
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "UART1 HTTP: HTTPDATA transfer failed (%s)", esp_err_to_name(err));
+        ESP_LOGW(TAG, "UART1 HTTP: HTTPDATA transfer failed (%s, len=%u, resp=%s)",
+                 esp_err_to_name(err), (unsigned)body_len, resp);
         goto cleanup;
     }
 

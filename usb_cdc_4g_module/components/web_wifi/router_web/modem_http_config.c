@@ -43,6 +43,7 @@
 #include "esp_wifi.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "serial_log.h"
 
 #include "app_wifi.h"
 #include "battery_monitor.h"
@@ -468,6 +469,13 @@ static void populate_imu_json(cJSON *obj, const mpu6050_status_t *imu)
     cJSON_AddNumberToObject(gyro, "x", imu->gx_dps);
     cJSON_AddNumberToObject(gyro, "y", imu->gy_dps);
     cJSON_AddNumberToObject(gyro, "z", imu->gz_dps);
+
+    cJSON *gact = cJSON_AddObjectToObject(obj, "gyro_activity");
+    cJSON_AddBoolToObject(gact, "active", imu->gyro_active);
+    cJSON_AddNumberToObject(gact, "std_dps", imu->gyro_std_dps);
+    cJSON_AddNumberToObject(gact, "dev_dps", imu->gyro_dev_dps);
+    cJSON_AddNumberToObject(gact, "active_sec", imu->gyro_active_sec);
+    cJSON_AddNumberToObject(gact, "still_sec", imu->gyro_still_sec);
 }
 
 static void format_sta_phy(const wifi_sta_info_t *sta, char *out, size_t out_len)
@@ -1773,6 +1781,216 @@ static esp_err_t api_imu_calibrate_post_handler(httpd_req_t *req)
     return send_json_response(req, root);
 }
 
+/* GET /api/imu/config */
+static esp_err_t api_imu_config_get_handler(httpd_req_t *req)
+{
+    if (check_basic_auth(req) != ESP_OK) return ESP_OK;
+    float mad_dps = 0.30f;
+    uint32_t avg_sec = 5;
+    mpu6050_get_gyro_wake_config(&mad_dps, &avg_sec);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "gyro_wake_dps", mad_dps);
+    cJSON_AddNumberToObject(root, "gyro_wake_sec", avg_sec);
+    return send_json_response(req, root);
+}
+
+/* POST /api/imu/config */
+static esp_err_t api_imu_config_post_handler(httpd_req_t *req)
+{
+    if (check_basic_auth(req) != ESP_OK) return ESP_OK;
+    cJSON *body = read_json_body(req);
+    if (!body) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
+    float mad_dps = 0.30f;
+    uint32_t avg_sec = 5;
+    mpu6050_get_gyro_wake_config(&mad_dps, &avg_sec);
+
+    cJSON *j_dps = cJSON_GetObjectItem(body, "gyro_wake_dps");
+    cJSON *j_sec = cJSON_GetObjectItem(body, "gyro_wake_sec");
+    if (cJSON_IsNumber(j_dps)) mad_dps = (float)j_dps->valuedouble;
+    if (cJSON_IsNumber(j_sec)) avg_sec = (uint32_t)j_sec->valueint;
+    cJSON_Delete(body);
+
+    esp_err_t err = mpu6050_set_gyro_wake_config(mad_dps, avg_sec);
+    mpu6050_get_gyro_wake_config(&mad_dps, &avg_sec);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", err == ESP_OK);
+    cJSON_AddNumberToObject(root, "gyro_wake_dps", mad_dps);
+    cJSON_AddNumberToObject(root, "gyro_wake_sec", avg_sec);
+    return send_json_response(req, root);
+}
+
+/* GET /api/imu/log */
+static esp_err_t api_imu_log_get_handler(httpd_req_t *req)
+{
+    if (check_basic_auth(req) != ESP_OK) return ESP_OK;
+    mpu6050_log_status_t st = {0};
+    mpu6050_log_get_status(&st);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "active", st.active);
+    cJSON_AddBoolToObject(root, "file_exists", st.file_exists);
+    cJSON_AddNumberToObject(root, "samples_logged", st.samples_logged);
+    cJSON_AddNumberToObject(root, "file_bytes", st.file_bytes);
+    cJSON_AddNumberToObject(root, "max_bytes", st.max_bytes);
+    return send_json_response(req, root);
+}
+
+/* POST /api/imu/log */
+static esp_err_t api_imu_log_post_handler(httpd_req_t *req)
+{
+    if (check_basic_auth(req) != ESP_OK) return ESP_OK;
+    cJSON *body = read_json_body(req);
+    if (!body) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
+    cJSON *act = cJSON_GetObjectItem(body, "action");
+    const char *action = cJSON_IsString(act) ? act->valuestring : "";
+
+    esp_err_t err = ESP_ERR_INVALID_ARG;
+    if (strcmp(action, "start") == 0) {
+        err = mpu6050_log_start();
+    } else if (strcmp(action, "stop") == 0) {
+        err = mpu6050_log_stop();
+    } else if (strcmp(action, "clear") == 0) {
+        err = mpu6050_log_clear();
+    }
+    cJSON_Delete(body);
+
+    mpu6050_log_status_t st = {0};
+    mpu6050_log_get_status(&st);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", err == ESP_OK);
+    cJSON_AddBoolToObject(root, "active", st.active);
+    cJSON_AddBoolToObject(root, "file_exists", st.file_exists);
+    cJSON_AddNumberToObject(root, "samples_logged", st.samples_logged);
+    cJSON_AddNumberToObject(root, "file_bytes", st.file_bytes);
+    cJSON_AddNumberToObject(root, "max_bytes", st.max_bytes);
+    return send_json_response(req, root);
+}
+
+/* GET /api/imu/log/download */
+static esp_err_t api_imu_log_download_get_handler(httpd_req_t *req)
+{
+    if (check_basic_auth(req) != ESP_OK) return ESP_OK;
+
+    web_server_ctx_t *ctx = (web_server_ctx_t *)req->user_ctx;
+    int fd = open(mpu6050_log_file_path(), O_RDONLY, 0);
+    if (fd == -1) {
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "No MPU log file recorded");
+        return ESP_FAIL;
+    }
+
+    httpd_resp_set_type(req, "text/csv; charset=utf-8");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"mpu_log.csv\"");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    ssize_t read_bytes;
+    do {
+        read_bytes = read(fd, ctx->scratch, SCRATCH_BUFSIZE);
+        if (read_bytes == -1) {
+            ESP_LOGE(TAG, "Failed to read MPU log file");
+            break;
+        } else if (read_bytes > 0) {
+            if (httpd_resp_send_chunk(req, ctx->scratch, read_bytes) != ESP_OK) {
+                close(fd);
+                httpd_resp_sendstr_chunk(req, NULL);
+                return ESP_FAIL;
+            }
+        }
+    } while (read_bytes > 0);
+
+    close(fd);
+    httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
+}
+
+static esp_err_t stream_serial_logs(httpd_req_t *req, uint64_t since_seq, bool as_attachment)
+{
+    web_server_ctx_t *ctx = (web_server_ctx_t *)req->user_ctx;
+    size_t cap = 0, used = 0;
+    uint64_t total_seq = 0, oldest_seq = 0;
+    serial_log_get_stats(&cap, &used, &total_seq, &oldest_seq);
+
+    bool truncated = (since_seq > total_seq) || (since_seq < oldest_seq && oldest_seq > 0);
+    uint64_t cur_seq = (since_seq > total_seq || since_seq < oldest_seq) ? oldest_seq : since_seq;
+
+    char hdr_cap[24], hdr_used[24], hdr_total[24], hdr_oldest[24];
+    snprintf(hdr_cap, sizeof(hdr_cap), "%zu", cap);
+    snprintf(hdr_used, sizeof(hdr_used), "%zu", used);
+    snprintf(hdr_total, sizeof(hdr_total), "%" PRIu64, total_seq);
+    snprintf(hdr_oldest, sizeof(hdr_oldest), "%" PRIu64, oldest_seq);
+
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-Log-Capacity", hdr_cap);
+    httpd_resp_set_hdr(req, "X-Log-Used", hdr_used);
+    httpd_resp_set_hdr(req, "X-Log-Total", hdr_total);
+    httpd_resp_set_hdr(req, "X-Log-Oldest", hdr_oldest);
+    httpd_resp_set_hdr(req, "X-Log-Truncated", truncated ? "1" : "0");
+    if (as_attachment) {
+        httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"esp32_serial.log\"");
+    }
+
+    while (cur_seq < total_seq) {
+        size_t max_chunk = (size_t)MIN((uint64_t)SCRATCH_BUFSIZE, total_seq - cur_seq);
+        size_t copied = 0;
+        uint64_t next_seq = cur_seq;
+        uint64_t latest_total = total_seq;
+        bool chunk_trunc = false;
+
+        serial_log_read_chunk(cur_seq, ctx->scratch, max_chunk, &copied, &next_seq, &latest_total, &chunk_trunc);
+        if (copied == 0) {
+            break;
+        }
+        if (httpd_resp_send_chunk(req, ctx->scratch, copied) != ESP_OK) {
+            httpd_resp_sendstr_chunk(req, NULL);
+            return ESP_FAIL;
+        }
+        cur_seq = next_seq;
+    }
+
+    httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
+}
+
+/* GET /api/logs?since=<seq> */
+static esp_err_t api_logs_get_handler(httpd_req_t *req)
+{
+    if (check_basic_auth(req) != ESP_OK) return ESP_OK;
+
+    uint64_t since_seq = 0;
+    char qbuf[64];
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK) {
+        char val[32];
+        if (httpd_query_key_value(qbuf, "since", val, sizeof(val)) == ESP_OK) {
+            since_seq = strtoull(val, NULL, 10);
+        }
+    }
+
+    return stream_serial_logs(req, since_seq, false);
+}
+
+/* GET /api/logs/download */
+static esp_err_t api_logs_download_get_handler(httpd_req_t *req)
+{
+    if (check_basic_auth(req) != ESP_OK) return ESP_OK;
+    return stream_serial_logs(req, 0, true);
+}
+
+/* POST /api/logs/clear */
+static esp_err_t api_logs_clear_post_handler(httpd_req_t *req)
+{
+    if (check_basic_auth(req) != ESP_OK) return ESP_OK;
+    serial_log_clear();
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", true);
+    return send_json_response(req, root);
+}
+
 /* GET /api/battery */
 static esp_err_t api_battery_get_handler(httpd_req_t *req)
 {
@@ -2100,7 +2318,7 @@ static httpd_handle_t start_webserver(const char *base_path)
     nvs_get_str_key("web_pass", s_web_ctx->auth_pass, &sz);
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 40;
+    config.max_uri_handlers = 48;
     config.max_open_sockets = 5;    /* Fits comfortably inside CONFIG_LWIP_MAX_SOCKETS=10 */
     config.stack_size = 8192;
     config.lru_purge_enable = true;
@@ -2142,7 +2360,15 @@ static httpd_handle_t start_webserver(const char *base_path)
         { .uri = "/api/settings",           .method = HTTP_POST, .handler = api_settings_post_handler,         .user_ctx = s_web_ctx },
         { .uri = "/api/battery",            .method = HTTP_GET,  .handler = api_battery_get_handler,           .user_ctx = s_web_ctx },
         { .uri = "/api/imu",                .method = HTTP_GET,  .handler = api_imu_get_handler,               .user_ctx = s_web_ctx },
+        { .uri = "/api/imu/config",         .method = HTTP_GET,  .handler = api_imu_config_get_handler,        .user_ctx = s_web_ctx },
+        { .uri = "/api/imu/config",         .method = HTTP_POST, .handler = api_imu_config_post_handler,       .user_ctx = s_web_ctx },
         { .uri = "/api/imu/calibrate",      .method = HTTP_POST, .handler = api_imu_calibrate_post_handler,    .user_ctx = s_web_ctx },
+        { .uri = "/api/imu/log",            .method = HTTP_GET,  .handler = api_imu_log_get_handler,           .user_ctx = s_web_ctx },
+        { .uri = "/api/imu/log",            .method = HTTP_POST, .handler = api_imu_log_post_handler,          .user_ctx = s_web_ctx },
+        { .uri = "/api/imu/log/download",   .method = HTTP_GET,  .handler = api_imu_log_download_get_handler,  .user_ctx = s_web_ctx },
+        { .uri = "/api/logs",               .method = HTTP_GET,  .handler = api_logs_get_handler,              .user_ctx = s_web_ctx },
+        { .uri = "/api/logs/download",      .method = HTTP_GET,  .handler = api_logs_download_get_handler,     .user_ctx = s_web_ctx },
+        { .uri = "/api/logs/clear",         .method = HTTP_POST, .handler = api_logs_clear_post_handler,       .user_ctx = s_web_ctx },
         { .uri = "/api/clients",            .method = HTTP_GET,  .handler = api_clients_get_handler,           .user_ctx = s_web_ctx },
         { .uri = "/api/led",                .method = HTTP_GET,  .handler = api_led_get_handler,               .user_ctx = s_web_ctx },
         { .uri = "/api/led",                .method = HTTP_POST, .handler = api_led_post_handler,              .user_ctx = s_web_ctx },

@@ -34,11 +34,11 @@ typedef struct {
     char api_key[64];               /* Optional X-API-Key header */
     char device_id[32];             /* Unique tracker identifier */
     uint32_t log_interval_sec;      /* Aggregation & LittleFS log interval (2..300 s) */
-    uint32_t trip_timeout_sec;      /* Stillness timeout to finalize a trip (30..7200 s, default 1200 = 20m) */
+    uint32_t trip_timeout_sec;      /* Stillness timeout to finalize a trip (30..7200 s, default 900 = 15m; GPS when locked, gyro+accel when not) */
     uint32_t gps_drift_radius_m;    /* Ignore GPS wander within this radius while stationary (10..200 m, default 35) */
     float motion_g_threshold;       /* Linear-G threshold to start/keep trip active (0.05..2.0 g) */
     bool tls_skip_verify;           /* Allow self-signed HTTPS certificates */
-    bool sleep_light_pulse;         /* true = Light Sleep + 7s 33% orange LED pulse; false = Deep Sleep (LED off) */
+    bool sleep_light_pulse;         /* true = Light Sleep (10s) + 33% orange LED pulse; false = Deep Sleep (LED off) */
 } trip_logger_config_t;
 
 typedef enum {
@@ -156,7 +156,7 @@ esp_err_t trip_logger_sleep_test_start(void);
 esp_err_t trip_logger_sleep_test_reset(void);
 
 /**
- * @brief Set parked sleep mode (true = Light Sleep + 7s 33% orange LED pulse, false = Deep Sleep LED off).
+ * @brief Set parked sleep mode (true = Light Sleep (10s) + 33% orange LED pulse, false = Deep Sleep LED off).
  */
 esp_err_t trip_logger_sleep_test_set_mode(bool light_sleep_pulse);
 

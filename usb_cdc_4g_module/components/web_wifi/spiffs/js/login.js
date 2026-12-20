@@ -13,8 +13,10 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
     });
     const data = await res.json();
     if (res.ok && data.authenticated) {
-      sessionStorage.setItem('gw_auth', 'Basic ' + btoa(username + ':' + password));
-      window.location.href = '/';
+      try {
+        sessionStorage.setItem('gw_auth', 'Basic ' + btoa(username + ':' + password));
+      } catch (_) {}
+      window.location.replace('/');
     } else {
       errEl.textContent = 'Invalid username or password.';
       errEl.style.display = 'block';

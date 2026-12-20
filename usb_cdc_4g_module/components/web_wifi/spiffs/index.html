@@ -4,8 +4,16 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ESP32-S3 4G Gateway Admin</title>
+  <script>
+    try {
+      if (!sessionStorage.getItem('gw_auth')) {
+        window.location.replace('/login.html');
+      }
+    } catch (e) {
+      window.location.replace('/login.html');
+    }
+  </script>
   <link rel="stylesheet" href="/css/style.css">
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
 </head>
 <body>
 <div class="app-shell">
@@ -23,6 +31,7 @@
       <li><button data-page="location">&#9678; Location (OSM)</button></li>
       <li><button data-page="trip">&#9873; Trip Logger</button></li>
       <li><button data-page="sleeptest">&#9790; Sleep / Wake Test</button></li>
+      <li><button data-page="logs">&#9776; Serial Logs</button></li>
       <li><button data-page="settings">&#9881; General Settings</button></li>
     </ul>
     <div class="sidebar-footer">
@@ -500,6 +509,43 @@
           </div>
         </div>
 
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Light Sleep Gyro Wake-Up Config</div>
+              <div class="card-sub">Mean absolute deviation (deg/s) across Gyro X/Y/Z sustained for N seconds to wake from Light Sleep (saved to NVS)</div>
+            </div>
+            <button class="btn btn-primary btn-sm" id="btn-imu-cfg-save">Save</button>
+          </div>
+          <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr));">
+            <div class="field">
+              <label for="imu-cfg-gyro-dps">Gyro Wake Threshold (deg/s, 0.05&ndash;10.0)</label>
+              <input id="imu-cfg-gyro-dps" class="input" type="number" min="0.05" max="10.0" step="0.05" value="0.30">
+            </div>
+            <div class="field">
+              <label for="imu-cfg-gyro-sec">Sustained Average Duration (sec, 1&ndash;30)</label>
+              <input id="imu-cfg-gyro-sec" class="input" type="number" min="1" max="30" step="1" value="5">
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div>
+              <div class="card-title">MPU Data Logger (CSV)</div>
+              <div class="card-sub">Records 10 Hz MPU-6050 readings to <code>/spiffs/mpu_log.csv</code> until stopped (3 MB cap)</div>
+            </div>
+            <div class="row-inline">
+              <span id="imu-log-badge" class="badge badge-info">Stopped</span>
+              <span id="imu-log-stats" class="card-sub">0 samples (0 B)</span>
+              <button class="btn btn-primary btn-sm" id="btn-imu-log-start">Start</button>
+              <button class="btn btn-secondary btn-sm" id="btn-imu-log-stop">Stop</button>
+              <button class="btn btn-danger btn-sm" id="btn-imu-log-clear">Clear</button>
+              <button class="btn btn-secondary btn-sm" id="btn-imu-log-download">Download CSV</button>
+            </div>
+          </div>
+        </div>
+
         <div class="card">
           <div class="card-header">
             <div class="card-title">Live Output Feed</div>
@@ -534,6 +580,7 @@
             </div>
             <div class="kv-list">
               <div class="kv-row"><span class="kv-k">GNSS Receiver</span><span class="kv-v" id="loc-pwr">--</span></div>
+              <div class="kv-row"><span class="kv-k">Signal / Fix Quality</span><span class="kv-v"><span id="loc-quality-badge" class="badge badge-warn">--</span></span></div>
               <div class="kv-row"><span class="kv-k">Latitude</span><span class="kv-v" id="loc-lat">--</span></div>
               <div class="kv-row"><span class="kv-k">Longitude</span><span class="kv-v" id="loc-lon">--</span></div>
               <div class="kv-row"><span class="kv-k">Altitude</span><span class="kv-v" id="loc-alt">--</span></div>
@@ -757,7 +804,7 @@
               </div>
               <div class="field">
                 <label for="trip-cfg-timeout">Trip Completion Stillness Timeout (minutes, 0.5-120)</label>
-                <input id="trip-cfg-timeout" class="input" type="number" min="0.5" max="120" step="0.5" value="20">
+                <input id="trip-cfg-timeout" class="input" type="number" min="0.5" max="120" step="0.5" value="15">
               </div>
               <div class="field">
                 <label for="trip-cfg-gthr">Motion Start Threshold (linear g, 0.05-2.0)</label>
@@ -765,7 +812,7 @@
               </div>
             </div>
             <p class="card-sub" style="margin-top:10px;">
-              Trips upload automatically as soon as the stillness timeout completes (no periodic upload timer). Stationary GPS wander within the drift tolerance radius or poor-HDOP (&gt;4.0) jumps will not reset the stillness timer.
+              Trips upload automatically as soon as the stillness timeout completes (no periodic upload timer). Stationary GPS wander within the drift tolerance radius or poor-HDOP (&gt;4.0) jumps will not reset the stillness timer. Without a current GPS lock, sustained gyro rotation (x/y/z) is used to decide whether the vehicle is still moving; the same stillness timeout applies to returning to parked sleep after a wake-up with no trip.
             </p>
             <label class="field-check" style="margin-top:12px;">
               <input type="checkbox" id="trip-cfg-tlsskip"> Allow self-signed / unverified HTTPS certificates (testing only)
@@ -793,7 +840,7 @@
             <div class="field" style="margin-top:14px;">
               <label for="st-sleep-mode">Parked Sleep Mode</label>
               <select id="st-sleep-mode" class="select">
-                <option value="light_pulse">Light Sleep + 7s Orange LED Pulse (1s in / 1s out, 33% brightness)</option>
+                <option value="light_pulse">Light Sleep (10s) + 1s Orange LED Pulse (0.5s in / 0.5s out, 25% brightness)</option>
                 <option value="deep_off">Deep Sleep &mdash; LED Off (lowest power, ~20 &micro;A ESP32-S3)</option>
               </select>
             </div>
@@ -822,13 +869,41 @@
           </div>
         </div>
       </section>
+
+      <!-- ==================== 8. SERIAL LOGS ==================== -->
+      <section class="page" id="page-logs">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Serial Output Log (PSRAM Ring Buffer)</div>
+              <div class="card-sub" id="logs-meta">Buffer: -- / 100 KB (no flash wear)</div>
+            </div>
+            <div class="row-inline" style="gap:8px;flex-wrap:wrap;">
+              <label style="display:flex;align-items:center;gap:6px;font-size:0.85rem;cursor:pointer;">
+                <input type="checkbox" id="logs-autorefresh" checked> Auto-refresh
+              </label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:0.85rem;cursor:pointer;">
+                <input type="checkbox" id="logs-autoscroll" checked> Auto-scroll
+              </label>
+              <button class="btn btn-secondary btn-sm" id="btn-logs-refresh">Refresh</button>
+              <button class="btn btn-secondary btn-sm" id="btn-logs-download">Download .log</button>
+              <button class="btn btn-danger btn-sm" id="btn-logs-clear">Clear</button>
+            </div>
+          </div>
+
+          <div class="row-inline" style="margin-bottom:10px;gap:8px;">
+            <input type="text" id="logs-filter" class="input" placeholder="Filter logs (e.g. modem_manager, ERR, GPS)..." style="flex:1;">
+          </div>
+
+          <pre id="serial-log-output" class="terminal" style="height:520px;margin:0;white-space:pre-wrap;word-break:break-word;overflow-y:auto;">Loading serial logs...</pre>
+        </div>
+      </section>
     </main>
   </div>
 </div>
 
 <div class="toast" id="toast"></div>
 
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
 <script src="/js/app.js"></script>
 </body>
 </html>

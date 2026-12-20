@@ -29,9 +29,9 @@ static status_led_info_t s_info = {
     .manual_override = false,
     .brightness = 30,
     .state = STATUS_LED_DISCONNECTED,
-    .r = 255,
+    .r = 128,
     .g = 0,
-    .b = 160,
+    .b = 0,
 };
 
 static uint8_t s_manual_r = 0, s_manual_g = 180, s_manual_b = 255;
@@ -68,27 +68,29 @@ static void ws2812_write_rgb(uint8_t r, uint8_t g, uint8_t b)
     xSemaphoreGive(s_rmt_mutex);
 }
 
-static void state_base_color(status_led_state_t st, uint8_t *r, uint8_t *g, uint8_t *b, float *period_sec)
+static void state_base_color(status_led_state_t st, uint8_t *r, uint8_t *g, uint8_t *b)
 {
     switch (st) {
+        case STATUS_LED_4G_RNDIS_AND_GPS:
+            *r = 0;   *g = 0;   *b = 128; /* Blue pulse: 4G + RNDIS + GNSS */
+            break;
+        case STATUS_LED_GPS_RADIO_SLEEP:
+            *r = 128; *g = 0;   *b = 128; /* Purple pulse: GNSS lock, 4G radio asleep by design */
+            break;
         case STATUS_LED_4G_AND_GPS:
-            *r = 0;   *g = 255; *b = 0;   *period_sec = 3.2f; /* Smooth green breathe */
+            *r = 0;   *g = 128; *b = 0;   /* Green pulse: 4G (AT) + GNSS */
             break;
         case STATUS_LED_4G_NO_GPS:
-            *r = 0;   *g = 110; *b = 255; *period_sec = 2.8f; /* Smooth blue breathe */
-            break;
-        case STATUS_LED_CONNECTING:
-            *r = 255; *g = 140; *b = 0;   *period_sec = 1.4f; /* Medium amber pulse */
-            break;
-        case STATUS_LED_ERROR:
-            *r = 255; *g = 0;   *b = 0;   *period_sec = 0.8f; /* Fast red pulse */
+            *r = 128; *g = 128; *b = 0;   /* Amber pulse: 4G connected, no GNSS */
             break;
         case STATUS_LED_MANUAL:
-            *r = s_manual_r; *g = s_manual_g; *b = s_manual_b; *period_sec = 3.0f;
+            *r = s_manual_r; *g = s_manual_g; *b = s_manual_b;
             break;
+        case STATUS_LED_CONNECTING:
+        case STATUS_LED_ERROR:
         case STATUS_LED_DISCONNECTED:
         default:
-            *r = 255; *g = 0;   *b = 160; *period_sec = 1.8f; /* Magenta pulse */
+            *r = 128; *g = 0;   *b = 0;   /* Red pulse: booting or no 4G */
             break;
     }
 }
@@ -96,7 +98,8 @@ static void state_base_color(status_led_state_t st, uint8_t *r, uint8_t *g, uint
 static void status_led_task(void *arg)
 {
     (void)arg;
-    float phase = 0.0f;
+    const uint32_t pulse_cycle_ms = 10000;
+    const uint32_t pulse_on_ms = 1000;
 
     while (1) {
         if (s_paused) {
@@ -116,8 +119,7 @@ static void status_led_task(void *arg)
         uint8_t fr = s_flash_r, fg = s_flash_g, fb = s_flash_b;
 
         uint8_t br = 0, bg = 0, bb = 0;
-        float period = 2.0f;
-        state_base_color(st, &br, &bg, &bb, &period);
+        state_base_color(st, &br, &bg, &bb);
         s_info.r = br;
         s_info.g = bg;
         s_info.b = bb;
@@ -130,12 +132,13 @@ static void status_led_task(void *arg)
                 out_g = (uint8_t)((float)fg * scale);
                 out_b = (uint8_t)((float)fb * scale);
             } else {
-                phase += (2.0f * 3.14159265f * ((float)LED_FRAME_MS / 1000.0f)) / period;
-                if (phase >= 6.2831853f) {
-                    phase -= 6.2831853f;
+                /* 1-second smooth pulse every 10 seconds; off for the remaining 9 seconds */
+                uint32_t cycle_pos_ms = (uint32_t)(now_ms % pulse_cycle_ms);
+                float wave = 0.0f;
+                if (cycle_pos_ms < pulse_on_ms) {
+                    float t = (float)cycle_pos_ms / (float)pulse_on_ms;
+                    wave = 0.5f * (1.0f - cosf(6.2831853f * t));
                 }
-                /* Smooth breathing curve in [0.12, 1.0] */
-                float wave = 0.12f + 0.88f * (0.5f * (1.0f - cosf(phase)));
                 float k = scale * wave;
                 out_r = (uint8_t)((float)br * k);
                 out_g = (uint8_t)((float)bg * k);
@@ -261,8 +264,10 @@ const char *status_led_state_str(status_led_state_t state)
     switch (state) {
         case STATUS_LED_DISCONNECTED: return "disconnected";
         case STATUS_LED_CONNECTING:   return "connecting";
-        case STATUS_LED_4G_NO_GPS:    return "4g_connected";
-        case STATUS_LED_4G_AND_GPS:   return "4g_and_gps_lock";
+        case STATUS_LED_4G_NO_GPS:        return "4g_connected";
+        case STATUS_LED_4G_AND_GPS:       return "4g_and_gps_lock";
+        case STATUS_LED_4G_RNDIS_AND_GPS: return "4g_rndis_and_gps_lock";
+        case STATUS_LED_GPS_RADIO_SLEEP:  return "gps_lock_radio_sleep";
         case STATUS_LED_ERROR:        return "error";
         case STATUS_LED_MANUAL:       return "manual";
         default:                      return "unknown";
