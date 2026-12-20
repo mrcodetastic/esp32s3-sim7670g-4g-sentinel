@@ -114,17 +114,15 @@ In automatic mode, the onboard WS2812B pulses smoothly (1 s fade every 10 s whil
 
 If you bought the **Waveshare ESP32-S3-SIM7670G-4G** expecting their official sample code and wiki to just work out of the box, here is a list of the traps we hit and had to reverse-engineer from the schematic, serial logs, and AT manuals:
 
-1. **Turning modem on without 18650 will cause Instant Brownout Loops**
-   **`GPIO33 = HIGH` is Modem ON and `GPIO33 = LOW` is Modem OFF**. When firmware initialized `GPIO33` without an 18650 battery installed, slamming `M2B` ON caused an inrush droop on `VBAT` → `U11` (`EA3036C`) → `UV3V3` (which powers the `CH334F` USB hub and `CH343P` UART chip!), killing `COM6` mid-boot. 
+1. **Cutting `GPIO33` Without a Safe Power-Down Can Damage SIM7670G Flash Memory**
+   **`GPIO33 = HIGH` is Modem ON and `GPIO33 = LOW` is Modem OFF** (via the `FDC6333C` `VVBAT` MOSFET `M2A`/`M2B`). Simply yanking `GPIO33` `LOW`—or blindly toggling it on every reboot/reset—cuts power mid-write and can corrupt or permanently damage the SIM7670G's internal NOR flash memory. Before driving `GPIO33` `LOW` (for Parked Sleep or a hard power-cycle), firmware must first issue a graceful `AT+CPOF` shutdown and wait `2.5 s` (`Toff >= 2 s` per the SIM7670G Hardware Design spec) so the modem detaches from LTE, flushes its flash, and powers down its PMU cleanly (`modem_manager_safe_power_off()`).
 2. **Silent Rejection of the `SIM7670G-MNGV` Modem (`VID: 0x05C6, PID: 0x9330`) & Slow PPP Baseline**
    Waveshare's `iot_usbh_modem` PPP examples hardcode older SIMCom USB IDs (`0x1E0E:0x9001` / `0x9011`, interface 5) and bottleneck throughput over serial PPP framing. Newer boards ship with the **Qualcomm QCX216-based `SIM7670G-MNGV`** (`VID: 0x05C6, PID: 0x9330`). On this branch, we replaced PPP with **`espressif/iot_usbh_rndis` + `espressif/iot_eth`** using wildcard USB matching (auto-detecting the RNDIS IAD across modem revisions), automatic UART1 RNDIS provisioning (`AT$MYCONFIG="USBNETMODE",0` and `AT+DIALMODE=0` when needed), *and* a **USB Host Enumeration** diagnostic (`GET /api/modem/usb`) — delivering **5× to 10× higher throughput** than the Waveshare PPP baseline.
 3. **2 MB Quad SPI PSRAM vs. 8 MB Octal PSRAM Boot Loops**
    Despite various listings/templates suggesting 8 MB Octal PSRAM, the board actually uses an **`ESP32-S3R2`** with **2 MB Quad SPI PSRAM**. Enabling Octal PSRAM in `sdkconfig` causes `W octal_psram: PSRAM ID read error: 0x0000001c` and an endless reboot loop — *and* Octal PSRAM claims `GPIO33–GPIO37`, directly colliding with `GPIO33` (the modem power MOSFET!). Using `CONFIG_SPIRAM_MODE_QUAD=y` fixes both the boot loop and the GPIO33 conflict.
 4. **Sticky `"default"` APN**
    Sending `AT+CGDCONT=1,"IP","<apn>"` *after* the modem has already LTE-attached leaves CID 1 stuck on an unrouted `"default"` bearer (`+CGCONTRDP: 1,5,"default",...`) with empty DNS — `AT+CPING` works on the modem, the ESP32 gets an IP, and yet zero packets route to the internet. Fixing this required a proper **`AT+CFUN=0` → `AT+CGDCONT` → `AT+CGAUTH` → `AT+CFUN=1`** LTE re-attach sequence and enabling SoftAP NAPT via `esp_netif_napt_enable()`.
-5. **USB Host Task Priority Starvation**
-   Default `iot_usbh_cdc` runs on Core 0 at low priority right alongside Wi-Fi/LwIP, choking USB throughput. Moving `usbh_cdc` to **Core 1 @ priority 16** and raising `CONFIG_USBH_TASK_BASE_PRIORITY=15` immediately smoothed out sustained RNDIS throughput.
-6. **DIP Switch Gotchas (`4G`, `USB`, `HUB`)**
+5. **DIP Switch Gotchas (`4G`, `USB`, `HUB`)**
    - `4G` DIP **ON** ORs `BAT_SET` directly onto `M2A`'s gate, forcing the SIM7670G permanently ON regardless of `GPIO33` (handy on USB power without a battery, fatal for battery standby).
    - `HUB` DIP **OFF** saves quiescent power in the car, *but* because the `CH343P` (`COM6`) sits downstream of the `CH334F` USB hub, you lose `COM6` flashing/monitoring until you flip `HUB` back **ON**.
 
